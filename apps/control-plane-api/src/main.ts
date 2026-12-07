@@ -1167,18 +1167,21 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
                 }
               } else {
                 // fail: prefer failed when possible, else blocked
-                if (["running", "queued", "leased", "ready", "pending", "blocked"].includes(task.status)) {
-                  if (task.status === "blocked") {
-                    // blocked can't go to failed directly; keep blocked but record failure decision
-                    updatedTask = task;
-                    toStatus = "blocked";
-                  } else {
-                    toStatus = "failed";
-                    updatedTask = await transitionTaskBySteps(tx, tenantId, taskId, task.status as TaskStatus, "failed");
-                  }
-                } else {
-                  toStatus = task.status as TaskStatus;
+                if (["running", "queued", "leased", "ready", "pending"].includes(task.status)) {
+                  toStatus = "failed";
+                  updatedTask = await transitionTaskBySteps(tx, tenantId, taskId, task.status as TaskStatus, "failed");
+                } else if (task.status === "blocked") {
+                  // blocked can't go to failed directly; keep blocked but record failure decision
                   updatedTask = task;
+                  toStatus = "blocked";
+                } else {
+                  // terminal or unsupported transition (e.g. succeeded/verified -> failed)
+                  throw new DomainError(
+                    "INVALID_STATE_TRANSITION",
+                    `Cannot evaluate task as fail from status ${task.status}`,
+                    409,
+                    { task_id: taskId, from: task.status, to: "failed" },
+                  );
                 }
               }
 
