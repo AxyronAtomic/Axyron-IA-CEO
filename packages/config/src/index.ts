@@ -20,6 +20,13 @@ export interface AppConfig {
   artifactsDir: string;
   defaultMaxReplans: number;
   defaultTaskMaxAttempts: number;
+  localOwner: {
+    token: string | undefined;
+    sessionSecret: string | undefined;
+    tenantId: string;
+    userId: string;
+    email: string;
+  };
 }
 
 function readEnv(name: string): string | undefined {
@@ -75,6 +82,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       artifactsDir: readEnv("ARTIFACTS_DIR") ?? "./data/artifacts",
       defaultMaxReplans: readInt("DEFAULT_MAX_REPLANS", 3),
       defaultTaskMaxAttempts: readInt("DEFAULT_TASK_MAX_ATTEMPTS", 3),
+      localOwner: {
+        token: readEnv("LOCAL_OWNER_TOKEN"),
+        sessionSecret: readEnv("LOCAL_SESSION_SECRET"),
+        tenantId: readEnv("LOCAL_OWNER_TENANT_ID") ?? "tenant_local_owner",
+        userId: readEnv("LOCAL_OWNER_USER_ID") ?? "user_local_owner",
+        email: readEnv("LOCAL_OWNER_EMAIL") ?? "owner@local.axyron",
+      },
     };
   } finally {
     if (env !== prev) {
@@ -100,5 +114,12 @@ export function redactConfigForLog(config: AppConfig): Record<string, unknown> {
     },
     databaseUrlConfigured: Boolean(config.databaseUrl),
     artifactsDir: config.artifactsDir,
+    localOwner: {
+      tokenConfigured: Boolean(config.localOwner.token),
+      sessionSecretConfigured: Boolean(config.localOwner.sessionSecret),
+      tenantId: config.localOwner.tenantId,
+      userId: config.localOwner.userId,
+      email: config.localOwner.email,
+    },
   };
 }

@@ -178,3 +178,46 @@ export async function listTasksByGoal(db: DbClient, tenantId: string, goalId: st
   );
   return res.rows.map(map);
 }
+
+export async function listTasksByPlan(db: DbClient, tenantId: string, planId: string): Promise<TaskRow[]> {
+  const res = await db.query<TaskDbRow>(
+    `SELECT * FROM tasks WHERE tenant_id = ${ph(db.kind, 1)} AND plan_id = ${ph(db.kind, 2)} ORDER BY created_at ASC`,
+    [tenantId, planId],
+  );
+  return res.rows.map(map);
+}
+
+export async function updateTaskStatus(
+  db: DbClient,
+  tenantId: string,
+  taskId: string,
+  status: TaskStatus,
+  extra?: { lastErrorCode?: string | null; blockedReason?: string | null },
+): Promise<TaskRow | null> {
+  const now = nowIso();
+  const lastErrorCode = extra && "lastErrorCode" in extra ? extra.lastErrorCode ?? null : undefined;
+  const blockedReason = extra && "blockedReason" in extra ? extra.blockedReason ?? null : undefined;
+  if (lastErrorCode !== undefined && blockedReason !== undefined) {
+    await db.query(
+      `UPDATE tasks SET status = ${ph(db.kind, 1)}, last_error_code = ${ph(db.kind, 2)}, blocked_reason = ${ph(db.kind, 3)}, updated_at = ${ph(db.kind, 4)} WHERE tenant_id = ${ph(db.kind, 5)} AND id = ${ph(db.kind, 6)}`,
+      [status, lastErrorCode, blockedReason, now, tenantId, taskId],
+    );
+  } else if (lastErrorCode !== undefined) {
+    await db.query(
+      `UPDATE tasks SET status = ${ph(db.kind, 1)}, last_error_code = ${ph(db.kind, 2)}, updated_at = ${ph(db.kind, 3)} WHERE tenant_id = ${ph(db.kind, 4)} AND id = ${ph(db.kind, 5)}`,
+      [status, lastErrorCode, now, tenantId, taskId],
+    );
+  } else if (blockedReason !== undefined) {
+    await db.query(
+      `UPDATE tasks SET status = ${ph(db.kind, 1)}, blocked_reason = ${ph(db.kind, 2)}, updated_at = ${ph(db.kind, 3)} WHERE tenant_id = ${ph(db.kind, 4)} AND id = ${ph(db.kind, 5)}`,
+      [status, blockedReason, now, tenantId, taskId],
+    );
+  } else {
+    await db.query(
+      `UPDATE tasks SET status = ${ph(db.kind, 1)}, updated_at = ${ph(db.kind, 2)} WHERE tenant_id = ${ph(db.kind, 3)} AND id = ${ph(db.kind, 4)}`,
+      [status, now, tenantId, taskId],
+    );
+  }
+  return getTaskById(db, tenantId, taskId);
+}
+

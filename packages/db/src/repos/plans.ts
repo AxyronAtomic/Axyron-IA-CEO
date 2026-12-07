@@ -113,3 +113,23 @@ export async function listPlansByGoal(db: DbClient, tenantId: string, goalId: st
   );
   return res.rows.map(map);
 }
+
+export async function updatePlanStatus(db: DbClient, tenantId: string, planId: string, status: PlanStatus): Promise<PlanRow | null> {
+  // plans are versioned/mostly immutable; status is a controlled lifecycle field.
+  await db.query(
+    `UPDATE plans SET status = ${ph(db.kind, 1)} WHERE tenant_id = ${ph(db.kind, 2)} AND id = ${ph(db.kind, 3)}`,
+    [status, tenantId, planId],
+  );
+  return getPlanById(db, tenantId, planId);
+}
+
+export async function getNextPlanVersion(db: DbClient, tenantId: string, goalId: string): Promise<number> {
+  const res = await db.query<{ max_version: number | string | null }>(
+    `SELECT MAX(version) AS max_version FROM plans WHERE tenant_id = ${ph(db.kind, 1)} AND goal_id = ${ph(db.kind, 2)}`,
+    [tenantId, goalId],
+  );
+  const raw = res.rows[0]?.max_version;
+  const max = raw === null || raw === undefined ? 0 : Number(raw);
+  return (Number.isFinite(max) ? max : 0) + 1;
+}
+

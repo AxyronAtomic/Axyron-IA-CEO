@@ -2,18 +2,82 @@ import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { loadConfig, type AppConfig } from "@axyron/config";
 import { createLogger } from "@axyron/observability";
+import {
+  DomainError,
+  assertGoalTransition,
+  assertPlanTransition,
+  assertTaskTransition,
+  assertTenantId,
+  newId,
+  payloadHash,
+  validateSuccessCriteria,
+  type GoalStatus,
+  type PlanStatus,
+  type TaskStatus,
+} from "@axyron/domain";
+import {
+  type AnyDb,
+  type DbClient,
+  type EvidenceRow,
+  type GoalRow,
+  type PlanRow,
+  type TaskRow,
+  createTenant,
+  enqueueOutboxEvent,
+  getGoalById,
+  getIdempotencyKey,
+  getNextPlanVersion,
+  getPlanById,
+  getTaskById,
+  getTenantById,
+  insertAuditEvent,
+  insertDecision,
+  insertEvidence,
+  insertGoal,
+  insertIdempotencyKey,
+  insertPlan,
+  insertTask,
+  listAuditEventsByTenant,
+  listEvidenceBySubject,
+  listGoalsByTenant,
+  listPlansByGoal,
+  listTasksByGoal,
+  migrateDb,
+  openDb,
+  setGoalCurrentPlan,
+  updateGoalStatus,
+  updatePlanStatus,
+  updateTaskStatus,
+} from "@axyron/db";
+import {
+  AuthError,
+  LocalOwnerIdentityProvider,
+  assertTenantAccess,
+  parseBearerAuthorization,
+  type AuthContext,
+  type IdentityProvider,
+} from "@axyron/security";
 
 export interface ApiServerOptions {
   config?: AppConfig;
   port?: number;
   host?: string;
+  db?: AnyDb;
+  identityProvider?: IdentityProvider;
 }
 
 export interface StartedApiServer {
   server: http.Server;
   port: number;
   url: string;
+  db: AnyDb;
   close: () => Promise<void>;
+}
+
+type JsonObject = Record<string, unknown>;
+
+interface RouteMatch {
+  params: Record<string, string>;
 }
 
 function pickHeader(value: string | string[] | undefined): string | undefined {
@@ -32,77 +96,1143 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown, heade
   res.end(payload);
 }
 
-export function createApiServer(options: ApiServerOptions = {}): { server: http.Server; config: AppConfig } {
+async function readJsonBody(req: http.IncomingMessage, limitBytes = 1024 * 1024): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > limitBytes) {
+      throw new DomainError("PAYLOAD_TOO_LARGE", "Request body too large", 413);
+    }
+    chunks.push(buf);
+  }
+  if (chunks.length === 0) return {};
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new DomainError("INVALID_JSON", "Request body must be valid JSON", 400);
+  }
+}
+
+function asObject(value: unknown, field = "body"): JsonObject {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new DomainError("VALIDATION_ERROR", `${field} must be a JSON object`, 400);
+  }
+  return value as JsonObject;
+}
+
+function asString(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new DomainError("VALIDATION_ERROR", `${field} must be a non-empty string`, 400);
+  }
+  return value;
+}
+
+function asOptionalString(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new DomainError("VALIDATION_ERROR", `${field} must be a string`, 400);
+  const t = value.trim();
+  return t.length === 0 ? undefined : t;
+}
+
+function matchPath(pathname: string, pattern: string): RouteMatch | null {
+  const a = pathname.split("/").filter(Boolean);
+  const b = pattern.split("/").filter(Boolean);
+  if (a.length !== b.length) return null;
+  const params: Record<string, string> = {};
+  for (let i = 0; i < b.length; i++) {
+    const bp = b[i]!;
+    const ap = a[i]!;
+    if (bp.startsWith(":")) {
+      params[bp.slice(1)] = decodeURIComponent(ap);
+    } else if (bp !== ap) {
+      return null;
+    }
+  }
+  return { params };
+}
+
+function errBody(err: unknown, requestId: string, correlationId: string): { status: number; body: unknown } {
+  if (err instanceof AuthError) {
+    return {
+      status: err.status,
+      body: { ok: false, error: { code: err.code, message: err.message }, requestId, correlationId },
+    };
+  }
+  if (err instanceof DomainError) {
+    return {
+      status: err.status,
+      body: {
+        ok: false,
+        error: { code: err.code, message: err.message, ...(err.details !== undefined ? { details: err.details } : {}) },
+        requestId,
+        correlationId,
+      },
+    };
+  }
+  const message = err instanceof Error ? err.message : "Internal server error";
+  return {
+    status: 500,
+    body: { ok: false, error: { code: "INTERNAL_ERROR", message }, requestId, correlationId },
+  };
+}
+
+async function ensureTenant(db: DbClient, tenantId: string, name = "Local Owner Tenant"): Promise<void> {
+  const existing = await getTenantById(db, tenantId);
+  if (!existing) {
+    await createTenant(db, { id: tenantId, name, ownerUserId: null, config: { bootstrap: true } });
+  }
+}
+
+async function recordMutationSideEffects(
+  db: DbClient,
+  input: {
+    tenantId: string;
+    actor: AuthContext;
+    action: string;
+    targetType: string;
+    targetId: string;
+    correlationId: string;
+    causationId?: string | null;
+    requestId: string;
+    outcome?: "success" | "failure" | "blocked" | "pending";
+    payload?: JsonObject;
+    subjectType?: string;
+    subjectId?: string;
+  },
+): Promise<void> {
+  const eventId = newId("evt");
+  const auditId = newId("aud");
+  const occurredAt = nowIso();
+  const payload = input.payload ?? {};
+  await insertAuditEvent(db, {
+    id: auditId,
+    tenantId: input.tenantId,
+    occurredAt,
+    actorType: input.actor.actorType,
+    actorId: input.actor.actorId,
+    action: input.action,
+    targetType: input.targetType,
+    targetId: input.targetId,
+    authorization: "allow",
+    outcome: input.outcome ?? "success",
+    correlationId: input.correlationId,
+    causationId: input.causationId ?? null,
+    requestId: input.requestId,
+    evidenceRef: null,
+    payload,
+  });
+  await enqueueOutboxEvent(db, {
+    id: eventId,
+    tenantId: input.tenantId,
+    eventType: `axyron.${input.targetType}.${input.action}.v1`,
+    schemaVersion: "1.0",
+    occurredAt,
+    producer: "control-plane-api",
+    correlationId: input.correlationId,
+    causationId: input.causationId ?? auditId,
+    idempotencyKey: `${input.action}:${input.targetType}:${input.targetId}:${auditId}`,
+    subjectType: input.subjectType ?? input.targetType,
+    subjectId: input.subjectId ?? input.targetId,
+    payload: {
+      ...payload,
+      audit_event_id: auditId,
+      actor_id: input.actor.actorId,
+      actor_type: input.actor.actorType,
+    },
+  });
+}
+
+function goalSummary(row: GoalRow) {
+  return {
+    id: row.id,
+    tenant_id: row.tenant_id,
+    title: row.title,
+    objective: row.objective,
+    status: row.status,
+    priority: row.priority,
+    success_criteria: row.success_criteria,
+    constraints: row.constraints,
+    current_plan_id: row.current_plan_id,
+    context_summary: row.context_summary,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    completed_at: row.completed_at,
+  };
+}
+
+function planSummary(row: PlanRow) {
+  return {
+    id: row.id,
+    tenant_id: row.tenant_id,
+    goal_id: row.goal_id,
+    version: row.version,
+    status: row.status,
+    trigger: row.trigger,
+    rationale: row.rationale,
+    risk_level: row.risk_level,
+    created_by_type: row.created_by_type,
+    created_by_id: row.created_by_id,
+    created_at: row.created_at,
+  };
+}
+
+function taskSummary(row: TaskRow) {
+  return {
+    id: row.id,
+    tenant_id: row.tenant_id,
+    goal_id: row.goal_id,
+    plan_id: row.plan_id,
+    title: row.title,
+    description: row.description,
+    type: row.type,
+    status: row.status,
+    priority: row.priority,
+    attempt_count: row.attempt_count,
+    max_attempts: row.max_attempts,
+    last_error_code: row.last_error_code,
+    blocked_reason: row.blocked_reason,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function evidenceSummary(row: EvidenceRow) {
+  return {
+    id: row.id,
+    tenant_id: row.tenant_id,
+    subject_type: row.subject_type,
+    subject_id: row.subject_id,
+    kind: row.kind,
+    uri_ref: row.uri_ref,
+    content_hash: row.content_hash,
+    mime_type: row.mime_type,
+    size_bytes: row.size_bytes,
+    producer_type: row.producer_type,
+    producer_id: row.producer_id,
+    metadata: row.metadata,
+    created_at: row.created_at,
+  };
+}
+
+function getTenantHeader(req: http.IncomingMessage): string | undefined {
+  return pickHeader(req.headers["x-tenant-id"]);
+}
+
+async function authenticate(
+  req: http.IncomingMessage,
+  identityProvider: IdentityProvider,
+): Promise<AuthContext> {
+  const token = parseBearerAuthorization(pickHeader(req.headers["authorization"]));
+  if (!token) {
+    throw new AuthError("UNAUTHORIZED", "Missing bearer token");
+  }
+  const ctx = await identityProvider.authenticateBearer(token);
+  if (!ctx) {
+    throw new AuthError("UNAUTHORIZED", "Invalid bearer token");
+  }
+  return ctx;
+}
+
+async function requireAuthAndTenant(
+  req: http.IncomingMessage,
+  identityProvider: IdentityProvider,
+  opts?: { tenantFromQuery?: string | undefined; requireTenantHeader?: boolean },
+): Promise<{ auth: AuthContext; tenantId: string }> {
+  const auth = await authenticate(req, identityProvider);
+  const headerTenant = getTenantHeader(req);
+  const queryTenant = opts?.tenantFromQuery;
+  const requested = headerTenant ?? queryTenant;
+  if (!requested) {
+    throw new AuthError("FORBIDDEN", "x-tenant-id header is required");
+  }
+  if (headerTenant && queryTenant && headerTenant !== queryTenant) {
+    throw new AuthError("FORBIDDEN", "Tenant header/query mismatch");
+  }
+  const tenantId = assertTenantAccess(auth, requested);
+  return { auth, tenantId };
+}
+
+interface IdempotencyContext {
+  key: string;
+  route: string;
+  requestHash: string;
+}
+
+async function maybeReplayIdempotent(
+  db: DbClient,
+  tenantId: string,
+  actorId: string,
+  idem: IdempotencyContext | null,
+): Promise<{ status: number; body: unknown } | null> {
+  if (!idem) return null;
+  const existing = await getIdempotencyKey(db, tenantId, actorId, idem.route, idem.key);
+  if (!existing) return null;
+  if (existing.request_hash !== idem.requestHash) {
+    throw new DomainError("IDEMPOTENCY_KEY_CONFLICT", "Idempotency-Key reuse with different request payload", 409, {
+      route: idem.route,
+      idempotency_key: idem.key,
+    });
+  }
+  return { status: existing.status_code, body: existing.response_json };
+}
+
+async function storeIdempotent(
+  db: DbClient,
+  tenantId: string,
+  actorId: string,
+  idem: IdempotencyContext | null,
+  statusCode: number,
+  body: unknown,
+  resourceType?: string | null,
+  resourceId?: string | null,
+): Promise<void> {
+  if (!idem) return;
+  try {
+    await insertIdempotencyKey(db, {
+      id: newId("idem"),
+      tenantId,
+      actorId,
+      route: idem.route,
+      idempotencyKey: idem.key,
+      requestHash: idem.requestHash,
+      statusCode,
+      responseJson: body,
+      resourceType: resourceType ?? null,
+      resourceId: resourceId ?? null,
+    });
+  } catch (err) {
+    // Race-safe fallback: if another request stored the same key, keep original response.
+    const existing = await getIdempotencyKey(db, tenantId, actorId, idem.route, idem.key);
+    if (!existing) throw err;
+    if (existing.request_hash !== idem.requestHash) {
+      throw new DomainError("IDEMPOTENCY_KEY_CONFLICT", "Idempotency-Key reuse with different request payload", 409, {
+        route: idem.route,
+        idempotency_key: idem.key,
+      });
+    }
+    // same payload already stored by concurrent request; ignore
+  }
+}
+
+function getIdempotencyContext(req: http.IncomingMessage, route: string, body: unknown): IdempotencyContext | null {
+  const key = pickHeader(req.headers["idempotency-key"]);
+  if (!key) return null;
+  const trimmed = key.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 200) {
+    throw new DomainError("VALIDATION_ERROR", "Idempotency-Key is too long", 400);
+  }
+  return { key: trimmed, route, requestHash: payloadHash(body) };
+}
+
+function parseGoalCreateBody(body: unknown): {
+  title: string;
+  objective: string;
+  priority: "low" | "normal" | "high" | "critical";
+  successCriteria: ReturnType<typeof validateSuccessCriteria>;
+  constraints: JsonObject;
+  projectId?: string;
+  createInitialPlan: boolean;
+  plan?: { rationale?: string; tasks?: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number }> };
+} {
+  const o = asObject(body);
+  const title = asString(o["title"], "title");
+  const objective = asString(o["objective"], "objective");
+  const priorityRaw = asOptionalString(o["priority"], "priority") ?? "normal";
+  const allowedP = new Set(["low", "normal", "high", "critical"]);
+  if (!allowedP.has(priorityRaw)) throw new DomainError("VALIDATION_ERROR", "priority is invalid", 400);
+  const successCriteria = validateSuccessCriteria(o["success_criteria"]);
+  const constraints = (o["constraints"] && typeof o["constraints"] === "object" && !Array.isArray(o["constraints"])) ? (o["constraints"] as JsonObject) : {};
+  const projectId = asOptionalString(o["project_id"], "project_id");
+  const createInitialPlan = o["create_initial_plan"] === true || o["plan"] !== undefined;
+  let plan: { rationale?: string; tasks?: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number }> } | undefined;
+  if (o["plan"] !== undefined) {
+    const p = asObject(o["plan"], "plan");
+    const rationale = asOptionalString(p["rationale"], "plan.rationale");
+    const tasksRaw = p["tasks"];
+    let tasks: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number }> | undefined;
+    if (tasksRaw !== undefined) {
+      if (!Array.isArray(tasksRaw)) throw new DomainError("VALIDATION_ERROR", "plan.tasks must be an array", 400);
+      tasks = tasksRaw.map((t, i) => {
+        const to = asObject(t, `plan.tasks[${i}]`);
+        return {
+          title: asString(to["title"], `plan.tasks[${i}].title`),
+          description: asOptionalString(to["description"], `plan.tasks[${i}].description`),
+          type: asOptionalString(to["type"], `plan.tasks[${i}].type`),
+          priority: asOptionalString(to["priority"], `plan.tasks[${i}].priority`),
+          idempotencyKey: asOptionalString(to["idempotency_key"], `plan.tasks[${i}].idempotency_key`),
+          maxAttempts: typeof to["max_attempts"] === "number" && Number.isInteger(to["max_attempts"]) && to["max_attempts"] > 0 ? to["max_attempts"] : undefined,
+        };
+      });
+    }
+    plan = { rationale, tasks };
+  }
+  return { title, objective, priority: priorityRaw as "low" | "normal" | "high" | "critical", successCriteria, constraints, projectId, createInitialPlan, plan };
+}
+
+function normalizeTaskType(value: string | undefined): "analysis" | "orchestration" | "tool_execution" | "approval" | "human_input" | "verification" {
+  const allowed = new Set(["analysis", "orchestration", "tool_execution", "approval", "human_input", "verification"]);
+  const v = value ?? "analysis";
+  if (!allowed.has(v)) throw new DomainError("VALIDATION_ERROR", `task.type invalid: ${v}`, 400);
+  return v as "analysis" | "orchestration" | "tool_execution" | "approval" | "human_input" | "verification";
+}
+
+function normalizePriority(value: string | undefined): "low" | "normal" | "high" | "critical" {
+  const allowed = new Set(["low", "normal", "high", "critical"]);
+  const v = value ?? "normal";
+  if (!allowed.has(v)) throw new DomainError("VALIDATION_ERROR", `priority invalid: ${v}`, 400);
+  return v as "low" | "normal" | "high" | "critical";
+}
+
+function parsePlanCreateBody(body: unknown): { rationale: string; riskLevel: "low" | "medium" | "high"; assumptions?: string[]; tasks?: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number }> } {
+  const o = asObject(body);
+  const rationale = asString(o["rationale"], "rationale");
+  const risk = asOptionalString(o["risk_level"], "risk_level") ?? "low";
+  if (!["low", "medium", "high"].includes(risk)) throw new DomainError("VALIDATION_ERROR", "risk_level invalid", 400);
+  const assumptions = Array.isArray(o["assumptions"]) ? o["assumptions"].map((a, i) => asString(a, `assumptions[${i}]`)) : undefined;
+  let tasks: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number }> | undefined;
+  if (o["tasks"] !== undefined) {
+    if (!Array.isArray(o["tasks"])) throw new DomainError("VALIDATION_ERROR", "tasks must be an array", 400);
+    tasks = o["tasks"].map((t, i) => {
+      const to = asObject(t, `tasks[${i}]`);
+      return {
+        title: asString(to["title"], `tasks[${i}].title`),
+        description: asOptionalString(to["description"], `tasks[${i}].description`),
+        type: asOptionalString(to["type"], `tasks[${i}].type`),
+        priority: asOptionalString(to["priority"], `tasks[${i}].priority`),
+        idempotencyKey: asOptionalString(to["idempotency_key"], `tasks[${i}].idempotency_key`),
+        maxAttempts: typeof to["max_attempts"] === "number" && Number.isInteger(to["max_attempts"]) && to["max_attempts"] > 0 ? to["max_attempts"] : undefined,
+      };
+    });
+  }
+  return { rationale, riskLevel: risk as "low" | "medium" | "high", assumptions, tasks };
+}
+
+function parseTaskCreateBody(body: unknown): { title: string; description?: string; type: "analysis" | "orchestration" | "tool_execution" | "approval" | "human_input" | "verification"; priority: "low" | "normal" | "high" | "critical"; idempotencyKey?: string; maxAttempts?: number } {
+  const o = asObject(body);
+  return {
+    title: asString(o["title"], "title"),
+    description: asOptionalString(o["description"], "description"),
+    type: normalizeTaskType(asOptionalString(o["type"], "type")),
+    priority: normalizePriority(asOptionalString(o["priority"], "priority")),
+    idempotencyKey: asOptionalString(o["idempotency_key"], "idempotency_key"),
+    maxAttempts: typeof o["max_attempts"] === "number" && Number.isInteger(o["max_attempts"]) && o["max_attempts"] > 0 ? (o["max_attempts"] as number) : undefined,
+  };
+}
+
+function parseEvidenceBody(body: unknown): { kind: string; uriRef: string; contentHash?: string; mimeType?: string; sizeBytes?: number; metadata?: JsonObject } {
+  const o = asObject(body);
+  const kind = asString(o["kind"], "kind");
+  const uriRef = asString(o["uri_ref"], "uri_ref");
+  const contentHash = asOptionalString(o["content_hash"], "content_hash");
+  const mimeType = asOptionalString(o["mime_type"], "mime_type");
+  const sizeBytes = typeof o["size_bytes"] === "number" && Number.isInteger(o["size_bytes"]) && o["size_bytes"] >= 0 ? (o["size_bytes"] as number) : undefined;
+  const metadata = (o["metadata"] && typeof o["metadata"] === "object" && !Array.isArray(o["metadata"])) ? (o["metadata"] as JsonObject) : undefined;
+  return { kind, uriRef, contentHash, mimeType, sizeBytes, metadata };
+}
+
+function parseEvaluateBody(body: unknown): { decision: "pass" | "fail"; criteriaType: "manual_attestation" | "task_status"; note?: string } {
+  const o = asObject(body ?? {});
+  const decisionRaw = asOptionalString(o["decision"], "decision") ?? "pass";
+  if (decisionRaw !== "pass" && decisionRaw !== "fail") throw new DomainError("VALIDATION_ERROR", "decision must be pass|fail", 400);
+  const criteriaType = asOptionalString(o["criteria_type"], "criteria_type") ?? "manual_attestation";
+  if (criteriaType !== "manual_attestation" && criteriaType !== "task_status") {
+    throw new DomainError("VALIDATION_ERROR", "criteria_type must be manual_attestation|task_status", 400);
+  }
+  const note = asOptionalString(o["note"], "note");
+  return { decision: decisionRaw, criteriaType, note };
+}
+
+const TASK_PATHS: Record<string, TaskStatus[]> = {
+  // to succeeded
+  "pending->succeeded": ["ready", "queued", "leased", "running", "succeeded"],
+  "ready->succeeded": ["queued", "leased", "running", "succeeded"],
+  "queued->succeeded": ["leased", "running", "succeeded"],
+  "leased->succeeded": ["running", "succeeded"],
+  "running->succeeded": ["succeeded"],
+  "failed->succeeded": ["ready", "queued", "leased", "running", "succeeded"],
+  "blocked->succeeded": ["ready", "queued", "leased", "running", "succeeded"],
+  "succeeded->succeeded": [],
+  "verified->succeeded": [],
+  // to failed
+  "pending->failed": ["ready", "queued", "failed"],
+  "ready->failed": ["queued", "failed"],
+  "queued->failed": ["failed"],
+  "leased->failed": ["failed"],
+  "running->failed": ["failed"],
+  "blocked->failed": ["ready", "queued", "failed"],
+  "failed->failed": [],
+};
+
+function pathForTask(from: TaskStatus, to: TaskStatus): TaskStatus[] {
+  const key = `${from}->${to}`;
+  const p = TASK_PATHS[key];
+  if (!p) throw new DomainError("INVALID_STATE_TRANSITION", `No supported task evaluation path: ${from} -> ${to}`, 409);
+  return p;
+}
+
+async function transitionTaskBySteps(
+  db: DbClient,
+  tenantId: string,
+  taskId: string,
+  current: TaskStatus,
+  target: TaskStatus,
+): Promise<TaskRow> {
+  const steps = pathForTask(current, target);
+  let status = current;
+  let row: TaskRow | null = null;
+  for (const next of steps) {
+    assertTaskTransition(status, next);
+    row = await updateTaskStatus(db, tenantId, taskId, next);
+    if (!row) throw new DomainError("NOT_FOUND", "Task not found", 404);
+    status = next;
+  }
+  if (!row) {
+    const existing = await getTaskById(db, tenantId, taskId);
+    if (!existing) throw new DomainError("NOT_FOUND", "Task not found", 404);
+    return existing;
+  }
+  return row;
+}
+
+async function ensureGoalPlanCompatible(db: DbClient, tenantId: string, goalId: string): Promise<GoalRow> {
+  const goal = await getGoalById(db, tenantId, goalId);
+  if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+  // allow plan creation from these states; transition goal to planned when needed
+  if (goal.status === "draft") {
+    assertGoalTransition(goal.status, "planned");
+    const updated = await updateGoalStatus(db, tenantId, goalId, "planned");
+    if (!updated) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+    return updated;
+  }
+  if (goal.status === "replanning") {
+    assertGoalTransition(goal.status, "planned");
+    const updated = await updateGoalStatus(db, tenantId, goalId, "planned");
+    if (!updated) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+    return updated;
+  }
+  if (goal.status === "failed" || goal.status === "blocked") {
+    // move via replanning if possible
+    if (goal.status === "failed") {
+      assertGoalTransition("failed", "replanning");
+      await updateGoalStatus(db, tenantId, goalId, "replanning");
+      assertGoalTransition("replanning", "planned");
+      const updated = await updateGoalStatus(db, tenantId, goalId, "planned");
+      if (!updated) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+      return updated;
+    }
+    // blocked -> replanning -> planned
+    assertGoalTransition("blocked", "replanning");
+    await updateGoalStatus(db, tenantId, goalId, "replanning");
+    assertGoalTransition("replanning", "planned");
+    const updated = await updateGoalStatus(db, tenantId, goalId, "planned");
+    if (!updated) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+    return updated;
+  }
+  // planned/in_progress/evaluating/pending_approval are acceptable to attach another plan version
+  const allowed = new Set(["planned", "in_progress", "evaluating", "pending_approval"]);
+  if (!allowed.has(goal.status)) {
+    throw new DomainError("INVALID_STATE_TRANSITION", `Cannot create plan when goal is ${goal.status}`, 409);
+  }
+  return goal;
+}
+
+export function createApiServer(options: ApiServerOptions = {}): { server: http.Server; config: AppConfig; getDb: () => AnyDb | null } {
   const config = options.config ?? loadConfig(process.env);
   const logger = createLogger({ level: config.logLevel, service: "control-plane-api" });
+  const identityProvider = options.identityProvider ?? new LocalOwnerIdentityProvider({
+    token: config.localOwner.token,
+    tenantId: config.localOwner.tenantId,
+    userId: config.localOwner.userId,
+    email: config.localOwner.email,
+  });
+  let dbRef: AnyDb | null = options.db ?? null;
+
+  const getDb = () => dbRef;
+
+  async function ensureDb(): Promise<AnyDb> {
+    if (dbRef) return dbRef;
+    const opened = await openDb(config);
+    await migrateDb(opened);
+    dbRef = opened;
+    return dbRef;
+  }
 
   const server = http.createServer(async (req, res) => {
     const startedAt = Date.now();
     const requestId = pickHeader(req.headers[config.requestIdHeader]) ?? pickHeader(req.headers["x-request-id"]) ?? randomUUID();
     const correlationId = pickHeader(req.headers["x-correlation-id"]) ?? requestId;
-
-    const baseHeaders: Record<string, string> = {
-      "x-request-id": requestId,
-      "x-correlation-id": correlationId,
-    };
+    const baseHeaders: Record<string, string> = { "x-request-id": requestId, "x-correlation-id": correlationId };
 
     try {
       const method = (req.method ?? "GET").toUpperCase();
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const pathname = url.pathname;
 
-      if (method === "GET" && url.pathname === "/health") {
-        sendJson(res, 200, {
-          ok: true,
-          service: "control-plane-api",
-          ts: new Date().toISOString(),
-          dbProfile: config.dbProfile,
-        }, baseHeaders);
+      if (method === "GET" && pathname === "/health") {
+        sendJson(res, 200, { ok: true, service: "control-plane-api", ts: new Date().toISOString(), dbProfile: config.dbProfile }, baseHeaders);
         return;
       }
 
-      sendJson(res, 404, {
-        ok: false,
-        error: {
-          code: "NOT_FOUND",
-          message: "Route not found",
-        },
-        requestId,
-        correlationId,
-      }, baseHeaders);
+      // All /v1 routes require auth + tenant guard
+      if (pathname === "/v1" || pathname.startsWith("/v1/")) {
+        const db = await ensureDb();
+
+        // --- GET /v1/goals
+        if (method === "GET" && pathname === "/v1/goals") {
+          const { tenantId } = await requireAuthAndTenant(req, identityProvider);
+          const rows = await listGoalsByTenant(db, tenantId);
+          sendJson(res, 200, { ok: true, data: rows.map(goalSummary), requestId, correlationId }, baseHeaders);
+          return;
+        }
+
+        // --- POST /v1/goals
+        if (method === "POST" && pathname === "/v1/goals") {
+          const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+          const body = await readJsonBody(req);
+          const idem = getIdempotencyContext(req, "POST /v1/goals", body);
+          const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+          if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+          const input = parseGoalCreateBody(body);
+
+          const result = await db.transaction(async (tx) => {
+            await ensureTenant(tx, tenantId);
+            const goalId = newId("goal");
+            const goal = await insertGoal(tx, {
+              id: goalId,
+              tenantId,
+              projectId: input.projectId ?? null,
+              title: input.title,
+              objective: input.objective,
+              status: "draft",
+              priority: input.priority,
+              successCriteria: input.successCriteria,
+              constraints: input.constraints,
+              requestedBy: auth.actorId,
+              createdBy: auth.actorId,
+            });
+
+            let plan: PlanRow | undefined;
+            const tasks: TaskRow[] = [];
+            if (input.createInitialPlan) {
+              const planId = newId("plan");
+              assertGoalTransition("draft", "planned");
+              plan = await insertPlan(tx, {
+                id: planId,
+                tenantId,
+                goalId,
+                version: 1,
+                status: "active",
+                trigger: "initial",
+                rationale: input.plan?.rationale ?? "Initial plan (MVP bootstrap)",
+                assumptions: input.plan?.tasks ? [] : [],
+                riskLevel: "low",
+                createdByType: auth.actorType,
+                createdById: auth.actorId,
+              });
+              await updateGoalStatus(tx, tenantId, goalId, "planned");
+              await setGoalCurrentPlan(tx, tenantId, goalId, planId);
+
+              for (const t of (input.plan?.tasks ?? [])) {
+                const task = await insertTask(tx, {
+                  id: newId("task"),
+                  tenantId,
+                  goalId,
+                  planId,
+                  title: t.title,
+                  description: t.description ?? "",
+                  type: normalizeTaskType(t.type),
+                  status: "pending",
+                  priority: normalizePriority(t.priority),
+                  requiredCapabilities: [],
+                  input: {},
+                  expectedOutput: {},
+                  policyContext: {},
+                  idempotencyKey: t.idempotencyKey ?? `task:${goalId}:${planId}:${t.title}:${tasks.length}`,
+                  maxAttempts: t.maxAttempts ?? config.defaultTaskMaxAttempts,
+                  dependsOn: [],
+                });
+                tasks.push(task);
+                await recordMutationSideEffects(tx, {
+                  tenantId, actor: auth, action: "created", targetType: "task", targetId: task.id,
+                  correlationId, requestId, payload: { goal_id: goalId, plan_id: planId, title: task.title },
+                  subjectType: "task", subjectId: task.id,
+                });
+              }
+
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "created", targetType: "plan", targetId: plan.id,
+                correlationId, requestId, payload: { goal_id: goalId, version: plan.version },
+                subjectType: "plan", subjectId: plan.id,
+              });
+            }
+
+            await recordMutationSideEffects(tx, {
+              tenantId, actor: auth, action: "created", targetType: "goal", targetId: goal.id,
+              correlationId, requestId, payload: { title: goal.title, has_initial_plan: Boolean(plan) },
+              subjectType: "goal", subjectId: goal.id,
+            });
+
+            const freshGoal = (await getGoalById(tx, tenantId, goalId)) ?? goal;
+            return { goal: freshGoal, plan, tasks };
+          });
+
+          const responseBody = {
+            ok: true,
+            data: {
+              goal: goalSummary(result.goal),
+              ...(result.plan ? { plan: planSummary(result.plan) } : {}),
+              ...(result.tasks.length > 0 ? { tasks: result.tasks.map(taskSummary) } : {}),
+            },
+            requestId,
+            correlationId,
+          };
+          await storeIdempotent(db, tenantId, auth.actorId, idem, 201, responseBody, "goal", result.goal.id);
+          sendJson(res, 201, responseBody, baseHeaders);
+          return;
+        }
+
+        // --- GET /v1/goals/:id
+        {
+          const m = method === "GET" ? matchPath(pathname, "/v1/goals/:id") : null;
+          if (m) {
+            const { tenantId } = await requireAuthAndTenant(req, identityProvider);
+            assertTenantId(tenantId);
+            const goal = await getGoalById(db, tenantId, m.params["id"]!);
+            if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+            const plans = await listPlansByGoal(db, tenantId, goal.id);
+            const tasks = await listTasksByGoal(db, tenantId, goal.id);
+            sendJson(res, 200, {
+              ok: true,
+              data: { goal: goalSummary(goal), plans: plans.map(planSummary), tasks: tasks.map(taskSummary) },
+              requestId, correlationId,
+            }, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/goals/:id/plans
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/goals/:id/plans") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const goalId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/goals/${goalId}/plans`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const input = parsePlanCreateBody(body);
+
+            const result = await db.transaction(async (tx) => {
+              await ensureTenant(tx, tenantId);
+              const goal = await ensureGoalPlanCompatible(tx, tenantId, goalId);
+              const version = await getNextPlanVersion(tx, tenantId, goalId);
+              const planId = newId("plan");
+              const plan = await insertPlan(tx, {
+                id: planId,
+                tenantId,
+                goalId: goal.id,
+                version,
+                status: "active",
+                trigger: version === 1 ? "initial" : "manual",
+                rationale: input.rationale,
+                assumptions: input.assumptions ?? [],
+                riskLevel: input.riskLevel,
+                createdByType: auth.actorType,
+                createdById: auth.actorId,
+              });
+              // supersede previous active plan if any
+              const plans = await listPlansByGoal(tx, tenantId, goalId);
+              for (const p of plans) {
+                if (p.id !== plan.id && p.status === "active") {
+                  assertPlanTransition(p.status as PlanStatus, "superseded");
+                  await updatePlanStatus(tx, tenantId, p.id, "superseded");
+                }
+              }
+              await setGoalCurrentPlan(tx, tenantId, goalId, planId);
+
+              const tasks: TaskRow[] = [];
+              for (const t of (input.tasks ?? [])) {
+                const task = await insertTask(tx, {
+                  id: newId("task"),
+                  tenantId,
+                  goalId: goal.id,
+                  planId,
+                  title: t.title,
+                  description: t.description ?? "",
+                  type: normalizeTaskType(t.type),
+                  status: "pending",
+                  priority: normalizePriority(t.priority),
+                  requiredCapabilities: [],
+                  input: {},
+                  expectedOutput: {},
+                  policyContext: {},
+                  idempotencyKey: t.idempotencyKey ?? `task:${goal.id}:${planId}:${t.title}:${tasks.length}`,
+                  maxAttempts: t.maxAttempts ?? config.defaultTaskMaxAttempts,
+                  dependsOn: [],
+                });
+                tasks.push(task);
+                await recordMutationSideEffects(tx, {
+                  tenantId, actor: auth, action: "created", targetType: "task", targetId: task.id,
+                  correlationId, requestId, payload: { goal_id: goal.id, plan_id: planId, title: task.title },
+                  subjectType: "task", subjectId: task.id,
+                });
+              }
+
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "created", targetType: "plan", targetId: plan.id,
+                correlationId, requestId, payload: { goal_id: goal.id, version, task_count: tasks.length },
+                subjectType: "plan", subjectId: plan.id,
+              });
+              return { plan, tasks };
+            });
+
+            const responseBody = {
+              ok: true,
+              data: { plan: planSummary(result.plan), tasks: result.tasks.map(taskSummary) },
+              requestId, correlationId,
+            };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 201, responseBody, "plan", result.plan.id);
+            sendJson(res, 201, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/plans/:id/tasks
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/plans/:id/tasks") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const planId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/plans/${planId}/tasks`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const input = parseTaskCreateBody(body);
+
+            const result = await db.transaction(async (tx) => {
+              const plan = await getPlanById(tx, tenantId, planId);
+              if (!plan) throw new DomainError("NOT_FOUND", "Plan not found", 404);
+              const goal = await getGoalById(tx, tenantId, plan.goal_id);
+              if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+              const task = await insertTask(tx, {
+                id: newId("task"),
+                tenantId,
+                goalId: plan.goal_id,
+                planId: plan.id,
+                title: input.title,
+                description: input.description ?? "",
+                type: input.type,
+                status: "pending",
+                priority: input.priority,
+                requiredCapabilities: [],
+                input: {},
+                expectedOutput: {},
+                policyContext: {},
+                idempotencyKey: input.idempotencyKey ?? `task:${plan.goal_id}:${plan.id}:${newId("k")}`,
+                maxAttempts: input.maxAttempts ?? config.defaultTaskMaxAttempts,
+                dependsOn: [],
+              });
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "created", targetType: "task", targetId: task.id,
+                correlationId, requestId, payload: { goal_id: plan.goal_id, plan_id: plan.id, title: task.title },
+                subjectType: "task", subjectId: task.id,
+              });
+              return task;
+            });
+
+            const responseBody = { ok: true, data: { task: taskSummary(result) }, requestId, correlationId };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 201, responseBody, "task", result.id);
+            sendJson(res, 201, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/goals/:id/tasks (convenience: uses current/latest plan)
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/goals/:id/tasks") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const goalId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/goals/${goalId}/tasks`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const input = parseTaskCreateBody(body);
+
+            const result = await db.transaction(async (tx) => {
+              const goal = await getGoalById(tx, tenantId, goalId);
+              if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+              let planId = goal.current_plan_id;
+              if (!planId) {
+                const plans = await listPlansByGoal(tx, tenantId, goalId);
+                const last = plans[plans.length - 1];
+                planId = last?.id ?? null;
+              }
+              if (!planId) throw new DomainError("VALIDATION_ERROR", "Goal has no plan; create a plan first", 400);
+              const plan = await getPlanById(tx, tenantId, planId);
+              if (!plan) throw new DomainError("NOT_FOUND", "Plan not found", 404);
+              const task = await insertTask(tx, {
+                id: newId("task"),
+                tenantId,
+                goalId,
+                planId,
+                title: input.title,
+                description: input.description ?? "",
+                type: input.type,
+                status: "pending",
+                priority: input.priority,
+                requiredCapabilities: [],
+                input: {},
+                expectedOutput: {},
+                policyContext: {},
+                idempotencyKey: input.idempotencyKey ?? `task:${goalId}:${planId}:${newId("k")}`,
+                maxAttempts: input.maxAttempts ?? config.defaultTaskMaxAttempts,
+                dependsOn: [],
+              });
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "created", targetType: "task", targetId: task.id,
+                correlationId, requestId, payload: { goal_id: goalId, plan_id: planId, title: task.title },
+                subjectType: "task", subjectId: task.id,
+              });
+              return task;
+            });
+
+            const responseBody = { ok: true, data: { task: taskSummary(result) }, requestId, correlationId };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 201, responseBody, "task", result.id);
+            sendJson(res, 201, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/tasks/:id/evidence
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/tasks/:id/evidence") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const taskId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/tasks/${taskId}/evidence`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const input = parseEvidenceBody(body);
+
+            const result = await db.transaction(async (tx) => {
+              const task = await getTaskById(tx, tenantId, taskId);
+              if (!task) throw new DomainError("NOT_FOUND", "Task not found", 404);
+              const contentHash = input.contentHash ?? payloadHash({ kind: input.kind, uri_ref: input.uriRef, task_id: taskId });
+              const evidence = await insertEvidence(tx, {
+                id: newId("evd"),
+                tenantId,
+                subjectType: "task",
+                subjectId: taskId,
+                kind: input.kind,
+                uriRef: input.uriRef,
+                contentHash,
+                mimeType: input.mimeType ?? null,
+                sizeBytes: input.sizeBytes ?? null,
+                producerType: auth.actorType,
+                producerId: auth.actorId,
+                metadata: { ...(input.metadata ?? {}), task_status_at_capture: task.status },
+              });
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "attached", targetType: "evidence", targetId: evidence.id,
+                correlationId, requestId,
+                payload: { task_id: taskId, goal_id: task.goal_id, kind: evidence.kind, content_hash: evidence.content_hash },
+                subjectType: "evidence", subjectId: evidence.id,
+              });
+              return evidence;
+            });
+
+            const responseBody = { ok: true, data: { evidence: evidenceSummary(result) }, requestId, correlationId };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 201, responseBody, "evidence", result.id);
+            sendJson(res, 201, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/tasks/:id/evaluate
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/tasks/:id/evaluate") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const taskId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/tasks/${taskId}/evaluate`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const input = parseEvaluateBody(body);
+
+            const result = await db.transaction(async (tx) => {
+              const task = await getTaskById(tx, tenantId, taskId);
+              if (!task) throw new DomainError("NOT_FOUND", "Task not found", 404);
+
+              const evidence = await listEvidenceBySubject(tx, tenantId, "task", taskId);
+              if (evidence.length === 0) {
+                throw new DomainError("EVIDENCE_REQUIRED", "Task cannot be evaluated/completed without evidence", 409, { task_id: taskId });
+              }
+
+              // Deterministic evaluation: manual_attestation passes when evidence exists + decision=pass.
+              // task_status passes when evidence exists and decision=pass (task status evidence is represented by captured evidence).
+              const passed = input.decision === "pass";
+              let updatedTask: TaskRow = task;
+              let toStatus: TaskStatus;
+
+              if (passed) {
+                toStatus = "succeeded";
+                if (task.status !== "succeeded" && task.status !== "verified") {
+                  updatedTask = await transitionTaskBySteps(tx, tenantId, taskId, task.status as TaskStatus, "succeeded");
+                } else {
+                  updatedTask = task;
+                }
+              } else {
+                // fail: prefer failed when possible, else blocked
+                if (["running", "queued", "leased", "ready", "pending", "blocked"].includes(task.status)) {
+                  if (task.status === "blocked") {
+                    // blocked can't go to failed directly; keep blocked but record failure decision
+                    updatedTask = task;
+                    toStatus = "blocked";
+                  } else {
+                    toStatus = "failed";
+                    updatedTask = await transitionTaskBySteps(tx, tenantId, taskId, task.status as TaskStatus, "failed");
+                  }
+                } else {
+                  toStatus = task.status as TaskStatus;
+                  updatedTask = task;
+                }
+              }
+
+              const decision = await insertDecision(tx, {
+                id: newId("dec"),
+                tenantId,
+                goalId: task.goal_id,
+                planId: task.plan_id,
+                taskId: task.id,
+                actorType: auth.actorType,
+                actorId: auth.actorId,
+                decisionType: "task_evaluation",
+                summary: passed ? "Task evaluation passed" : "Task evaluation failed",
+                rationale: input.note ?? (passed ? "Deterministic evaluation passed with evidence" : "Deterministic evaluation failed"),
+                inputRefs: evidence.map((e) => ({ type: "evidence", id: e.id, kind: e.kind })),
+                output: {
+                  criteria_type: input.criteriaType,
+                  decision: input.decision,
+                  passed,
+                  evidence_count: evidence.length,
+                  task_status_before: task.status,
+                  task_status_after: updatedTask.status,
+                },
+              });
+
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "evaluated", targetType: "task", targetId: task.id,
+                correlationId, requestId,
+                payload: {
+                  goal_id: task.goal_id,
+                  plan_id: task.plan_id,
+                  decision_id: decision.id,
+                  criteria_type: input.criteriaType,
+                  passed,
+                  task_status_before: task.status,
+                  task_status_after: updatedTask.status,
+                  evidence_count: evidence.length,
+                },
+                subjectType: "task", subjectId: task.id,
+              });
+
+              return { task: updatedTask, decision, evidenceCount: evidence.length, passed };
+            });
+
+            const responseBody = {
+              ok: true,
+              data: {
+                task: taskSummary(result.task),
+                evaluation: {
+                  decision_id: result.decision.id,
+                  passed: result.passed,
+                  criteria_type: input.criteriaType,
+                  evidence_count: result.evidenceCount,
+                },
+              },
+              requestId,
+              correlationId,
+            };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 200, responseBody, "task", result.task.id);
+            sendJson(res, 200, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- GET /v1/audit?tenant=...
+        if (method === "GET" && pathname === "/v1/audit") {
+          const tenantFromQuery = url.searchParams.get("tenant") ?? undefined;
+          const { tenantId } = await requireAuthAndTenant(req, identityProvider, { tenantFromQuery });
+          const events = await listAuditEventsByTenant(db, tenantId);
+          sendJson(res, 200, {
+            ok: true,
+            data: events.map((e) => ({
+              id: e.id,
+              tenant_id: e.tenant_id,
+              occurred_at: e.occurred_at,
+              actor_type: e.actor_type,
+              actor_id: e.actor_id,
+              action: e.action,
+              target_type: e.target_type,
+              target_id: e.target_id,
+              authorization: e.authorization,
+              outcome: e.outcome,
+              correlation_id: e.correlation_id,
+              causation_id: e.causation_id,
+              request_id: e.request_id,
+              payload: e.payload,
+            })),
+            requestId,
+            correlationId,
+          }, baseHeaders);
+          return;
+        }
+
+        // Known /v1 prefix but no route
+        sendJson(res, 404, { ok: false, error: { code: "NOT_FOUND", message: "Route not found" }, requestId, correlationId }, baseHeaders);
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: { code: "NOT_FOUND", message: "Route not found" }, requestId, correlationId }, baseHeaders);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Internal server error";
-      logger.error("request_error", { requestId, correlationId, err, method: req.method, url: req.url });
+      const { status, body } = errBody(err, requestId, correlationId);
+      if (status >= 500) {
+        logger.error("request_error", { requestId, correlationId, err, method: req.method, url: req.url });
+      } else {
+        logger.warn("request_rejected", { requestId, correlationId, status, method: req.method, url: req.url, err: err instanceof Error ? err.message : String(err) });
+      }
       if (!res.headersSent) {
-        sendJson(res, 500, {
-          ok: false,
-          error: {
-            code: "INTERNAL_ERROR",
-            message,
-          },
-          requestId,
-          correlationId,
-        }, baseHeaders);
+        sendJson(res, status, body, baseHeaders);
       } else {
         res.end();
       }
     } finally {
       const durationMs = Date.now() - startedAt;
-      logger.info("http_request", {
-        method: req.method,
-        url: req.url,
-        statusCode: res.statusCode,
-        durationMs,
-        requestId,
-        correlationId,
-      });
+      logger.info("http_request", { method: req.method, url: req.url, statusCode: res.statusCode, durationMs, requestId, correlationId });
     }
   });
 
-  return { server, config };
+  return { server, config, getDb };
 }
 
 export async function startServer(options: ApiServerOptions = {}): Promise<StartedApiServer> {
-  const { server, config } = createApiServer(options);
+  const config = options.config ?? loadConfig(process.env);
+  let db = options.db ?? null;
+  let ownsDb = false;
+  if (!db) {
+    db = await openDb(config);
+    await migrateDb(db);
+    ownsDb = true;
+  }
+  const { server, getDb } = createApiServer({ ...options, config, db });
   const port = options.port ?? config.port;
   const host = options.host ?? "127.0.0.1";
 
@@ -122,28 +1252,39 @@ export async function startServer(options: ApiServerOptions = {}): Promise<Start
     server,
     port: actualPort,
     url,
-    close: () => new Promise<void>((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
-    }),
+    get db() {
+      return (getDb() ?? db) as AnyDb;
+    },
+    close: async () => {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+      if (ownsDb && db) {
+        await db.close();
+      }
+    },
   };
 }
 
 function isMainModule(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
-  // Works for both src (strip-types) and dist (.js) execution.
   return entry.endsWith("main.ts") || entry.endsWith("main.js");
 }
 
 async function main(): Promise<void> {
   const config = loadConfig(process.env);
-  const started = await startServer({ config });
+  // Eager open db so migrations run on boot.
+  const db = await openDb(config);
+  await migrateDb(db);
+  const started = await startServer({ config, db, port: config.port, host: "0.0.0.0" });
   const logger = createLogger({ level: config.logLevel, service: "control-plane-api" });
   logger.info("server_started", { url: started.url, dbProfile: config.dbProfile, env: config.appEnv });
 
   const shutdown = async (signal: string) => {
     logger.info("server_shutdown", { signal });
     await started.close();
+    await db.close();
     process.exit(0);
   };
 

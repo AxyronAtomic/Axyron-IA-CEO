@@ -3,24 +3,33 @@ import assert from "node:assert/strict";
 
 import { startServer } from "../src/main.ts";
 
+const testConfig = {
+  appEnv: "test",
+  port: 0,
+  logLevel: "error" as const,
+  requestIdHeader: "x-request-id",
+  authMode: "local-owner" as const,
+  dbProfile: "local-sqlite" as const,
+  sqlitePath: ":memory:",
+  databaseUrl: undefined,
+  pg: { host: "127.0.0.1", port: 5432, database: "axyron", user: "axyron", password: undefined },
+  artifactsDir: "./data/artifacts",
+  defaultMaxReplans: 3,
+  defaultTaskMaxAttempts: 3,
+  localOwner: {
+    token: "test-owner-token",
+    sessionSecret: "test-session-secret",
+    tenantId: "tenant_local_owner",
+    userId: "user_local_owner",
+    email: "owner@local.axyron",
+  },
+};
+
 test("GET /health returns ok JSON with request ids", async (t) => {
   const server = await startServer({
     port: 0,
     host: "127.0.0.1",
-    config: {
-      appEnv: "test",
-      port: 0,
-      logLevel: "error",
-      requestIdHeader: "x-request-id",
-      authMode: "local-owner",
-      dbProfile: "local-sqlite",
-      sqlitePath: ":memory:",
-      databaseUrl: undefined,
-      pg: { host: "127.0.0.1", port: 5432, database: "axyron", user: "axyron", password: undefined },
-      artifactsDir: "./data/artifacts",
-      defaultMaxReplans: 3,
-      defaultTaskMaxAttempts: 3,
-    },
+    config: testConfig,
   });
 
   t.after(async () => {
@@ -49,20 +58,7 @@ test("unknown route returns JSON 404", async (t) => {
   const server = await startServer({
     port: 0,
     host: "127.0.0.1",
-    config: {
-      appEnv: "test",
-      port: 0,
-      logLevel: "error",
-      requestIdHeader: "x-request-id",
-      authMode: "local-owner",
-      dbProfile: "local-sqlite",
-      sqlitePath: ":memory:",
-      databaseUrl: undefined,
-      pg: { host: "127.0.0.1", port: 5432, database: "axyron", user: "axyron", password: undefined },
-      artifactsDir: "./data/artifacts",
-      defaultMaxReplans: 3,
-      defaultTaskMaxAttempts: 3,
-    },
+    config: testConfig,
   });
 
   t.after(async () => {

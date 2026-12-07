@@ -1,15 +1,15 @@
 # Progreso verificable
 
-**Estado:** C01 diseño aceptado. C02 diseño aceptado por propietario (2026-12-06). C02 Fase 0/Fase 1 bootstrap técnico implementado en código local y pendiente de evidencia CI verde en GitHub Actions.  
+**Estado:** C01 diseño aceptado. C02 diseño aceptado por propietario (2026-12-06). C02 Fase 0/Fase 1 bootstrap implementado y CI #2 verde. Fase 1a (slice vertical mínimo) implementada en este commit; **pendiente evidencia CI verde del commit de Fase 1a**.  
 **Carrera activa:** Carrera 02 — AI CEO Core.  
-**Funcionalidad de producto implementada y verificada:** 0% (no se cuenta como progreso funcional de producto hasta CI verde y evidencia de criterios C02).  
+**Funcionalidad de producto implementada y verificada:** 0% (no se cuenta como progreso funcional de producto hasta CI verde y evidencia de criterios C02 end-to-end).  
 **Despliegue de producción:** no iniciado.
 
 ## Estado de carreras
 | Carrera | Estado | Evidencia |
 |---|---|---|
 | 01 — Arquitectura y diseño del sistema | Diseño aceptado por propietario (2026-12-06). Implementación: N/A (carrera documental). | `docs/architecture/C4_CONTEXT_CONTAINER.md`, `docs/architecture/COMPONENTS_AND_FLOWS.md`, `docs/architecture/SERVICE_CATALOG.md`, `docs/architecture/CONTRACTS.md`, `docs/architecture/DOMAIN_MODEL.md`, `docs/architecture/THREAT_MODEL.md`, `docs/architecture/EVOLUTION_PLAN.md`, `docs/adr/README.md`, `docs/adr/ADR-001`..`ADR-009` |
-| 02 — AI CEO Core | Diseño aceptado (2026-12-06). Fase 0/Fase 1 bootstrap en curso (monorepo, schema/migraciones, health/config/logger, repos DB mínimos, tests, CI). **Pendiente evidencia CI verde**. | `docs/architecture/CAREER-02-DESIGN.md`, `docs/adr/ADR-009-mvp-runtime-stack-proposal.md`, `apps/control-plane-api/`, `packages/*`, `infra/scripts/`, `.github/workflows/ci.yml` |
+| 02 — AI CEO Core | Diseño aceptado (2026-12-06). Fase 0/Fase 1 bootstrap CI verde (run #2). Fase 1a slice API/DB/auth mínimo implementado localmente; pendiente CI verde del commit. | `docs/architecture/CAREER-02-DESIGN.md`, `docs/adr/ADR-009-mvp-runtime-stack-proposal.md`, `apps/control-plane-api/`, `packages/*`, `infra/scripts/`, `.github/workflows/ci.yml`, CI run #2 https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/47750568412 (commit `6ed0ebb`, success) |
 | 03 — Infraestructura híbrida | Pendiente | No iniciada |
 | 04 — Entorno autónomo de ejecución | Pendiente | No iniciada |
 | 05 — Repositorios y fábrica de desarrollo | Pendiente | No iniciada |
@@ -34,25 +34,31 @@
 | 24 — Autonomía avanzada | Pendiente | No iniciada |
 | 25 — Seguridad, auditoría y producción | Pendiente | No iniciada |
 
-## Detalle C02 (bootstrap actual)
+## Detalle C02
 
-Implementado en repo (pendiente validación CI):
-- Monorepo npm workspaces + TS strict (`NodeNext`, `--experimental-strip-types` en runtime de dev/test).
-- Paquetes: `config`, `observability`, `domain`, `contracts` (stub), `db`, `queue` (stub), `security` (stub), `application` (stub).
-- DB: adaptadores SQLite/PG, factory por `DB_PROFILE`, migraciones SQL SQLite/PG `001_init` (append-only triggers para audit/attempts/decisions/evidence/approval_decisions).
-- Repos DB mínimos: tenants, plans, goals, tasks, audit, outbox.
-- API control-plane: `GET /health` con `request-id`/`correlation-id`.
-- Tests: dominio (transiciones/tenant guard/hash/validación criterios), DB integración SQLite (migración + tenant scope + append-only), API health.
-- Scripts: `infra/scripts/migrate.ts`, `infra/scripts/migrate.mjs`, `infra/scripts/check-no-secrets.mjs`, `infra/scripts/copy-migrations.mjs`.
-- CI: `.github/workflows/ci.yml` (Ubuntu, Node 22, install/typecheck/build/test).
+### Evidencia CI previa (verde)
+- Run #2 (GitHub Actions, CI): https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/47750568412
+- Commit: `6ed0ebb` (`fix(ci): add pg types for typecheck`)
+- Estado: **success** (2026-12-06). Valida bootstrap: install/typecheck/build/tests en Ubuntu + Node 22.
 
-No implementado todavía (siguientes slices C02):
-- Auth local-owner real (login/session/token), RBAC enforcement.
-- API CRUD goals/plans/tasks + state machine endpoints.
-- Goal planner y orchestrator real.
+### Fase 1a implementada en este slice (pendiente CI)
+- Auth local-owner mínimo: `LocalOwnerIdentityProvider` (bearer token desde env/config) + guard de tenant (`x-tenant-id` debe coincidir con `LOCAL_OWNER_TENANT_ID`); 401 missing/invalid auth, 403 tenant faltante/cross-tenant.
+- API `/v1` (node:http): `POST /v1/goals`, `GET /v1/goals`, `GET /v1/goals/:id`, `POST /v1/goals/:id/plans`, `POST /v1/plans/:id/tasks`, `POST /v1/goals/:id/tasks`, `POST /v1/tasks/:id/evidence`, `POST /v1/tasks/:id/evaluate`, `GET /v1/audit?tenant=...`.
+- Evaluación determinista: `manual_attestation` / `task_status`; **no completa/evalúa positivo sin evidencia** (`409 EVIDENCE_REQUIRED`).
+- Idempotencia: `Idempotency-Key` en POST mutaciones con tabla `idempotency_keys` (hash de payload canónico; replay/conflict).
+- Wiring transaccional: mutaciones usan transacción DB donde aplica; escriben `audit_events` + `outbox_events` (`axyron.<entity>.<action>.v1`, schema `1.0`).
+- State machines de dominio aplicadas en transiciones (goal/plan/task). Transición inválida => `409`.
+- Repos DB añadidos: `evidence`, `decisions`, `idempotency`; migración `002_idempotency` (SQLite/PG).
+- Config: `LOCAL_OWNER_TOKEN`, `LOCAL_OWNER_TENANT_ID/USER_ID/EMAIL`, `LOCAL_SESSION_SECRET` (opcional) en `.env.example` y loader/redacción de logs.
+- Tests (node:test, SQLite temporal): happy path goal→plan→task→evidence→evaluate; tenant isolation 401/403 sin leak; transición inválida 409; append-only audit (superficie sin delete/update) y audit scoped; no completar sin evidencia; idempotency replay/conflict. Ajuste health test para nuevo config.
+
+### No implementado todavía (siguientes slices C02)
+- Login/session/token issuance real (solo bearer local-owner por env en este slice).
+- RBAC completo por membership/roles (guard mínimo owner/tenant).
+- Goal planner/orchestrator real y replan automático.
 - Job queue/worker/leases/retries/DLQ runtime.
-- Approval gate enforcement end-to-end.
-- Audit hash-chain/verificación y evidence store real.
+- Approval gate enforcement end-to-end (solo modelo/estado base).
+- Audit hash-chain/verificación criptográfica y evidence store real (S3/objeto).
 - UI/panel y canales externos.
 
 ## Regla de cálculo
@@ -63,3 +69,4 @@ El porcentaje global se calcula a partir de criterios funcionales completados y 
 - 2026-12-06: Carrera 01 (Arquitectura y diseño) — entregables documentales creados (C4, componentes/flujos, catálogo de servicios, contratos, modelo de dominio, threat model, plan de evolución, ADR-001..008). Verificación: revisión de coherencia documental interna; sin pruebas de runtime porque no existe implementación. Progreso funcional de producto: 0%. Estado: pendiente de revisión/aceptación del propietario.
 - 2026-12-06: **Aceptación del propietario (C01)** — el propietario aceptó explícitamente el diseño de Carrera 01 ("asepto el diseño puedes abansar con la siguiente carrera"). Registro administrativo: C01 queda como diseño aceptado. **No cambia el progreso funcional de producto (sigue 0%)** porque no hay código implementado/verificado. Siguiente paso autorizado por propietario: avanzar a Carrera 02 (diseño/plan), sujeto a aceptación del plan antes de codificar.
 - 2026-12-06: C02 bootstrap técnico (Fase 0/Fase 1 inicial) preparado en repo: monorepo TS, schema/migraciones SQLite+PG, repos DB mínimos, API health, tests node:test, scripts de migración/no-secrets/copy-migrations, workflow CI. Verificación local de ejecución no realizada por limitación del entorno (node/npm no confiables en Android/proot); pendiente CI GitHub Actions como evidencia real. Progreso funcional de producto: 0%.
+- 2026-12-06: C02 CI #2 verde (https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/47750568412, commit `6ed0ebb`). Fase 1a slice vertical mínimo implementado en código (auth local-owner+tenant guard, API /v1 goals/plans/tasks/evidence/evaluate/audit, idempotency, audit/outbox wiring, state machines, tests node:test). Verificación local no ejecutada (no npm/node runtime confiable en este entorno); pendiente CI verde del commit.

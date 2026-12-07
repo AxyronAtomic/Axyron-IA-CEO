@@ -127,3 +127,48 @@ export async function listGoalsByTenant(db: DbClient, tenantId: string): Promise
   );
   return res.rows.map(map);
 }
+
+export async function updateGoalStatus(
+  db: DbClient,
+  tenantId: string,
+  goalId: string,
+  status: GoalStatus,
+  extra?: { completedAt?: string | null; contextSummary?: string | null },
+): Promise<GoalRow | null> {
+  const now = nowIso();
+  const completedAt = extra && "completedAt" in extra ? extra.completedAt ?? null : undefined;
+  const contextSummary = extra && "contextSummary" in extra ? extra.contextSummary ?? null : undefined;
+  // Build a small fixed update; callers pass known fields.
+  if (completedAt !== undefined && contextSummary !== undefined) {
+    await db.query(
+      `UPDATE goals SET status = ${ph(db.kind, 1)}, completed_at = ${ph(db.kind, 2)}, context_summary = ${ph(db.kind, 3)}, updated_at = ${ph(db.kind, 4)} WHERE tenant_id = ${ph(db.kind, 5)} AND id = ${ph(db.kind, 6)}`,
+      [status, completedAt, contextSummary, now, tenantId, goalId],
+    );
+  } else if (completedAt !== undefined) {
+    await db.query(
+      `UPDATE goals SET status = ${ph(db.kind, 1)}, completed_at = ${ph(db.kind, 2)}, updated_at = ${ph(db.kind, 3)} WHERE tenant_id = ${ph(db.kind, 4)} AND id = ${ph(db.kind, 5)}`,
+      [status, completedAt, now, tenantId, goalId],
+    );
+  } else if (contextSummary !== undefined) {
+    await db.query(
+      `UPDATE goals SET status = ${ph(db.kind, 1)}, context_summary = ${ph(db.kind, 2)}, updated_at = ${ph(db.kind, 3)} WHERE tenant_id = ${ph(db.kind, 4)} AND id = ${ph(db.kind, 5)}`,
+      [status, contextSummary, now, tenantId, goalId],
+    );
+  } else {
+    await db.query(
+      `UPDATE goals SET status = ${ph(db.kind, 1)}, updated_at = ${ph(db.kind, 2)} WHERE tenant_id = ${ph(db.kind, 3)} AND id = ${ph(db.kind, 4)}`,
+      [status, now, tenantId, goalId],
+    );
+  }
+  return getGoalById(db, tenantId, goalId);
+}
+
+export async function setGoalCurrentPlan(db: DbClient, tenantId: string, goalId: string, planId: string | null): Promise<GoalRow | null> {
+  const now = nowIso();
+  await db.query(
+    `UPDATE goals SET current_plan_id = ${ph(db.kind, 1)}, updated_at = ${ph(db.kind, 2)} WHERE tenant_id = ${ph(db.kind, 3)} AND id = ${ph(db.kind, 4)}`,
+    [planId, now, tenantId, goalId],
+  );
+  return getGoalById(db, tenantId, goalId);
+}
+
