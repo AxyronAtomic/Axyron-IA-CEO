@@ -1,15 +1,15 @@
 # Progreso verificable
 
-**Estado:** C01 diseño aceptado. C02 diseño aceptado por propietario (2026-12-06). C02 Fase 0/Fase 1 bootstrap implementado y CI #2 verde. Fase 1a (slice vertical mínimo) implementada en este commit; **pendiente evidencia CI verde del commit de Fase 1a**.  
+**Estado:** C01 diseño aceptado. C02 en implementación (Fase 0 bootstrap + Fase 1a slice vertical mínimo) con **CI verde** en main (run #10, 2026-12-07). C02 sigue **en curso** (no completada).  
 **Carrera activa:** Carrera 02 — AI CEO Core.  
-**Funcionalidad de producto implementada y verificada:** 0% (no se cuenta como progreso funcional de producto hasta CI verde y evidencia de criterios C02 end-to-end).  
+**Funcionalidad de producto implementada y verificada:** 0% (hay slice técnico verificado en CI, pero no se declara % funcional de producto hasta cerrar criterios de aceptación de C02 end-to-end).  
 **Despliegue de producción:** no iniciado.
 
 ## Estado de carreras
 | Carrera | Estado | Evidencia |
 |---|---|---|
 | 01 — Arquitectura y diseño del sistema | Diseño aceptado por propietario (2026-12-06). Implementación: N/A (carrera documental). | `docs/architecture/C4_CONTEXT_CONTAINER.md`, `docs/architecture/COMPONENTS_AND_FLOWS.md`, `docs/architecture/SERVICE_CATALOG.md`, `docs/architecture/CONTRACTS.md`, `docs/architecture/DOMAIN_MODEL.md`, `docs/architecture/THREAT_MODEL.md`, `docs/architecture/EVOLUTION_PLAN.md`, `docs/adr/README.md`, `docs/adr/ADR-001`..`ADR-009` |
-| 02 — AI CEO Core | Diseño aceptado (2026-12-06). Fase 0/Fase 1 bootstrap CI verde (run #2). Fase 1a slice API/DB/auth mínimo implementado localmente; pendiente CI verde del commit. | `docs/architecture/CAREER-02-DESIGN.md`, `docs/adr/ADR-009-mvp-runtime-stack-proposal.md`, `apps/control-plane-api/`, `packages/*`, `infra/scripts/`, `.github/workflows/ci.yml`, CI run #2 https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/47750568412 (commit `6ed0ebb`, success) |
+| 02 — AI CEO Core | En implementación. Fase 0 + Fase 1a (slice vertical mínimo) verificadas en CI verde (run #10). Pendiente completar C02: policy/approvals completos, OODA loop, replanificación, worker/dispatcher, evaluación de evidencias completa, contratos/tests de aceptación C02. | `docs/architecture/CAREER-02-DESIGN.md`, `docs/adr/ADR-009-mvp-runtime-stack-proposal.md`, `apps/control-plane-api/`, `packages/*`, `infra/scripts/`, `.github/workflows/ci.yml`, CI #2 https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/47750568412 (`6ed0ebb`, success), CI #10 https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/47944030091 (`249c6b3`, success) |
 | 03 — Infraestructura híbrida | Pendiente | No iniciada |
 | 04 — Entorno autónomo de ejecución | Pendiente | No iniciada |
 | 05 — Repositorios y fábrica de desarrollo | Pendiente | No iniciada |
@@ -41,10 +41,11 @@
 - Commit: `6ed0ebb` (`fix(ci): add pg types for typecheck`)
 - Estado: **success** (2026-12-06). Valida bootstrap: install/typecheck/build/tests en Ubuntu + Node 22.
 
-### Fase 1a implementada en este slice (pendiente CI)
+### Fase 1a verificada en CI (verde)
+- CI #10 (GitHub Actions): https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/47944030091 — **success** (commit `249c6b3`, 2026-12-07). Cubre typecheck/build/tests.
 - Auth local-owner mínimo: `LocalOwnerIdentityProvider` (bearer token desde env/config) + guard de tenant (`x-tenant-id` debe coincidir con `LOCAL_OWNER_TENANT_ID`); 401 missing/invalid auth, 403 tenant faltante/cross-tenant.
 - API `/v1` (node:http): `POST /v1/goals`, `GET /v1/goals`, `GET /v1/goals/:id`, `POST /v1/goals/:id/plans`, `POST /v1/plans/:id/tasks`, `POST /v1/goals/:id/tasks`, `POST /v1/tasks/:id/evidence`, `POST /v1/tasks/:id/evaluate`, `GET /v1/audit?tenant=...`.
-- Evaluación determinista: `manual_attestation` / `task_status`; **no completa/evalúa positivo sin evidencia** (`409 EVIDENCE_REQUIRED`).
+- Evaluación determinista: `manual_attestation` / `task_status`; **no completa/evalúa positivo sin evidencia** (`409 EVIDENCE_REQUIRED`). Evaluación fail desde estado terminal inválido => `409 INVALID_STATE_TRANSITION`.
 - Idempotencia: `Idempotency-Key` en POST mutaciones con tabla `idempotency_keys` (hash de payload canónico; replay/conflict).
 - Wiring transaccional: mutaciones usan transacción DB donde aplica; escriben `audit_events` + `outbox_events` (`axyron.<entity>.<action>.v1`, schema `1.0`).
 - State machines de dominio aplicadas en transiciones (goal/plan/task). Transición inválida => `409`.
@@ -70,3 +71,4 @@ El porcentaje global se calcula a partir de criterios funcionales completados y 
 - 2026-12-06: **Aceptación del propietario (C01)** — el propietario aceptó explícitamente el diseño de Carrera 01 ("asepto el diseño puedes abansar con la siguiente carrera"). Registro administrativo: C01 queda como diseño aceptado. **No cambia el progreso funcional de producto (sigue 0%)** porque no hay código implementado/verificado. Siguiente paso autorizado por propietario: avanzar a Carrera 02 (diseño/plan), sujeto a aceptación del plan antes de codificar.
 - 2026-12-06: C02 bootstrap técnico (Fase 0/Fase 1 inicial) preparado en repo: monorepo TS, schema/migraciones SQLite+PG, repos DB mínimos, API health, tests node:test, scripts de migración/no-secrets/copy-migrations, workflow CI. Verificación local de ejecución no realizada por limitación del entorno (node/npm no confiables en Android/proot); pendiente CI GitHub Actions como evidencia real. Progreso funcional de producto: 0%.
 - 2026-12-06: C02 CI #2 verde (https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/47750568412, commit `6ed0ebb`). Fase 1a slice vertical mínimo implementado en código (auth local-owner+tenant guard, API /v1 goals/plans/tasks/evidence/evaluate/audit, idempotency, audit/outbox wiring, state machines, tests node:test). Verificación local no ejecutada (no npm/node runtime confiable en este entorno); pendiente CI verde del commit.
+- 2026-12-07: C02 Fase 1a llevada a CI verde tras correcciones iterativas (typecheck/ts exactOptionalPropertyTypes/bootstrap tenant-user/FK/validación transición). **CI #10 verde**: https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/47944030091 (commit `249c6b3`, success). Slice verificado: auth+tenant guard, CRUD mínimo goals/plans/tasks, evidence+evaluación determinista, audit append-only, outbox events, idempotency, tests node:test en Linux x86_64 Actions. C02 sigue en curso (no completada).
