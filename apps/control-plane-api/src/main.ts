@@ -461,13 +461,18 @@ function parseGoalCreateBody(body: unknown): {
       if (!Array.isArray(tasksRaw)) throw new DomainError("VALIDATION_ERROR", "plan.tasks must be an array", 400);
       tasks = tasksRaw.map((t, i) => {
         const to = asObject(t, `plan.tasks[${i}]`);
+        const desc = asOptionalString(to["description"], `plan.tasks[${i}].description`);
+        const type = asOptionalString(to["type"], `plan.tasks[${i}].type`);
+        const priority = asOptionalString(to["priority"], `plan.tasks[${i}].priority`);
+        const idempotencyKey = asOptionalString(to["idempotency_key"], `plan.tasks[${i}].idempotency_key`);
+        const maxAttempts = typeof to["max_attempts"] === "number" && Number.isInteger(to["max_attempts"]) && to["max_attempts"] > 0 ? (to["max_attempts"] as number) : undefined;
         return {
           title: asString(to["title"], `plan.tasks[${i}].title`),
-          description: asOptionalString(to["description"], `plan.tasks[${i}].description`),
-          type: asOptionalString(to["type"], `plan.tasks[${i}].type`),
-          priority: asOptionalString(to["priority"], `plan.tasks[${i}].priority`),
-          idempotencyKey: asOptionalString(to["idempotency_key"], `plan.tasks[${i}].idempotency_key`),
-          maxAttempts: typeof to["max_attempts"] === "number" && Number.isInteger(to["max_attempts"]) && to["max_attempts"] > 0 ? to["max_attempts"] : undefined,
+          ...(desc !== undefined ? { description: desc } : {}),
+          ...(type !== undefined ? { type } : {}),
+          ...(priority !== undefined ? { priority } : {}),
+          ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+          ...(maxAttempts !== undefined ? { maxAttempts } : {}),
         };
       });
     }
@@ -513,13 +518,18 @@ function parsePlanCreateBody(body: unknown): { rationale: string; riskLevel: "lo
     if (!Array.isArray(o["tasks"])) throw new DomainError("VALIDATION_ERROR", "tasks must be an array", 400);
     tasks = o["tasks"].map((t, i) => {
       const to = asObject(t, `tasks[${i}]`);
+      const desc = asOptionalString(to["description"], `tasks[${i}].description`);
+      const type = asOptionalString(to["type"], `tasks[${i}].type`);
+      const priority = asOptionalString(to["priority"], `tasks[${i}].priority`);
+      const idempotencyKey = asOptionalString(to["idempotency_key"], `tasks[${i}].idempotency_key`);
+      const maxAttempts = typeof to["max_attempts"] === "number" && Number.isInteger(to["max_attempts"]) && to["max_attempts"] > 0 ? (to["max_attempts"] as number) : undefined;
       return {
         title: asString(to["title"], `tasks[${i}].title`),
-        description: asOptionalString(to["description"], `tasks[${i}].description`),
-        type: asOptionalString(to["type"], `tasks[${i}].type`),
-        priority: asOptionalString(to["priority"], `tasks[${i}].priority`),
-        idempotencyKey: asOptionalString(to["idempotency_key"], `tasks[${i}].idempotency_key`),
-        maxAttempts: typeof to["max_attempts"] === "number" && Number.isInteger(to["max_attempts"]) && to["max_attempts"] > 0 ? to["max_attempts"] : undefined,
+        ...(desc !== undefined ? { description: desc } : {}),
+        ...(type !== undefined ? { type } : {}),
+        ...(priority !== undefined ? { priority } : {}),
+        ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        ...(maxAttempts !== undefined ? { maxAttempts } : {}),
       };
     });
   }
@@ -749,6 +759,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             if (input.createInitialPlan) {
               const planId = newId("plan");
               assertGoalTransition("draft", "planned");
+              const createdByType = auth.actorType === "policy" ? "system" : auth.actorType;
               plan = await createPlan(tx, {
                 id: planId,
                 tenantId,
@@ -759,7 +770,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
                 rationale: input.plan?.rationale ?? "Initial plan (MVP bootstrap)",
                 assumptions: input.plan?.tasks ? [] : [],
                 riskLevel: "low",
-                createdByType: auth.actorType,
+                createdByType,
                 createdById: auth.actorId,
               });
               await updateGoalStatus(tx, tenantId, goalId, "planned");
@@ -860,6 +871,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               const goal = await ensureGoalPlanCompatible(tx, tenantId, goalId);
               const version = await getNextPlanVersion(tx, tenantId, goalId);
               const planId = newId("plan");
+              const createdByType = auth.actorType === "policy" ? "system" : auth.actorType;
               const plan = await createPlan(tx, {
                 id: planId,
                 tenantId,
@@ -870,7 +882,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
                 rationale: input.rationale,
                 assumptions: input.assumptions ?? [],
                 riskLevel: input.riskLevel,
-                createdByType: auth.actorType,
+                createdByType,
                 createdById: auth.actorId,
               });
               // supersede previous active plan if any
