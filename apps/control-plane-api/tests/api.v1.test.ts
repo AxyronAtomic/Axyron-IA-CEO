@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import { startServer } from "../src/main.ts";
 
-const OWNER_TOKEN = "test-owner-token";
+const OWNER_TOKEN = "example-owner-token";
 const TENANT = "tenant_local_owner";
 
 function makeConfig() {
@@ -22,7 +22,7 @@ function makeConfig() {
     defaultTaskMaxAttempts: 3,
     localOwner: {
       token: OWNER_TOKEN,
-      sessionSecret: "test-session-secret",
+      sessionSecret: "example-session-secret",
       tenantId: TENANT,
       userId: "user_local_owner",
       email: "owner@local.axyron",

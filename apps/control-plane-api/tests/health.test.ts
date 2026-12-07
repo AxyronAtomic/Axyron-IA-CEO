@@ -17,8 +17,8 @@ const testConfig = {
   defaultMaxReplans: 3,
   defaultTaskMaxAttempts: 3,
   localOwner: {
-    token: "test-owner-token",
-    sessionSecret: "test-session-secret",
+    token: "example-owner-token",
+    sessionSecret: "example-session-secret",
     tenantId: "tenant_local_owner",
     userId: "user_local_owner",
     email: "owner@local.axyron",
