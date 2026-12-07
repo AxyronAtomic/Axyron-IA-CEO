@@ -775,7 +775,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
           const input = parseGoalCreateBody(body);
 
           const result = await db.transaction(async (tx) => {
-            await ensureTenant(tx, tenantId, { ownerUserId: auth.actorId, ownerEmail: auth.email });
+            await ensureTenant(tx, tenantId, { ownerUserId: auth.actorId, ownerEmail: auth.subject });
             const goalId = newId("goal");
             const goal = await createGoal(tx, {
               id: goalId,
@@ -903,7 +903,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             const input = parsePlanCreateBody(body);
 
             const result = await db.transaction(async (tx) => {
-              await ensureTenant(tx, tenantId, { ownerUserId: auth.actorId, ownerEmail: auth.email });
+              await ensureTenant(tx, tenantId, { ownerUserId: auth.actorId, ownerEmail: auth.subject });
               const goal = await ensureGoalPlanCompatible(tx, tenantId, goalId);
               const version = await getNextPlanVersion(tx, tenantId, goalId);
               const planId = newId("plan");
