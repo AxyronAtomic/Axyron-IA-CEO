@@ -9,6 +9,7 @@ import {
   assertTaskTransition,
   assertTenantId,
   newId,
+  nowIso,
   payloadHash,
   validateSuccessCriteria,
   type GoalStatus,
@@ -34,10 +35,10 @@ import {
   insertAuditEvent,
   insertDecision,
   insertEvidence,
-  insertGoal,
+  createGoal,
   insertIdempotencyKey,
-  insertPlan,
-  insertTask,
+  createPlan,
+  createTask,
   listAuditEventsByTenant,
   listEvidenceBySubject,
   listGoalsByTenant,
@@ -470,9 +471,21 @@ function parseGoalCreateBody(body: unknown): {
         };
       });
     }
-    plan = { rationale, tasks };
+    plan = {
+      ...(rationale !== undefined ? { rationale } : {}),
+      ...(tasks !== undefined ? { tasks } : {}),
+    };
   }
-  return { title, objective, priority: priorityRaw as "low" | "normal" | "high" | "critical", successCriteria, constraints, projectId, createInitialPlan, plan };
+  return {
+    title,
+    objective,
+    priority: priorityRaw as "low" | "normal" | "high" | "critical",
+    successCriteria,
+    constraints,
+    ...(projectId !== undefined ? { projectId } : {}),
+    createInitialPlan,
+    ...(plan !== undefined ? { plan } : {}),
+  };
 }
 
 function normalizeTaskType(value: string | undefined): "analysis" | "orchestration" | "tool_execution" | "approval" | "human_input" | "verification" {
@@ -510,18 +523,26 @@ function parsePlanCreateBody(body: unknown): { rationale: string; riskLevel: "lo
       };
     });
   }
-  return { rationale, riskLevel: risk as "low" | "medium" | "high", assumptions, tasks };
+  return {
+    rationale,
+    riskLevel: risk as "low" | "medium" | "high",
+    ...(assumptions !== undefined ? { assumptions } : {}),
+    ...(tasks !== undefined ? { tasks } : {}),
+  };
 }
 
 function parseTaskCreateBody(body: unknown): { title: string; description?: string; type: "analysis" | "orchestration" | "tool_execution" | "approval" | "human_input" | "verification"; priority: "low" | "normal" | "high" | "critical"; idempotencyKey?: string; maxAttempts?: number } {
   const o = asObject(body);
+  const description = asOptionalString(o["description"], "description");
+  const idempotencyKey = asOptionalString(o["idempotency_key"], "idempotency_key");
+  const maxAttempts = typeof o["max_attempts"] === "number" && Number.isInteger(o["max_attempts"]) && o["max_attempts"] > 0 ? (o["max_attempts"] as number) : undefined;
   return {
     title: asString(o["title"], "title"),
-    description: asOptionalString(o["description"], "description"),
+    ...(description !== undefined ? { description } : {}),
     type: normalizeTaskType(asOptionalString(o["type"], "type")),
     priority: normalizePriority(asOptionalString(o["priority"], "priority")),
-    idempotencyKey: asOptionalString(o["idempotency_key"], "idempotency_key"),
-    maxAttempts: typeof o["max_attempts"] === "number" && Number.isInteger(o["max_attempts"]) && o["max_attempts"] > 0 ? (o["max_attempts"] as number) : undefined,
+    ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+    ...(maxAttempts !== undefined ? { maxAttempts } : {}),
   };
 }
 
@@ -533,7 +554,14 @@ function parseEvidenceBody(body: unknown): { kind: string; uriRef: string; conte
   const mimeType = asOptionalString(o["mime_type"], "mime_type");
   const sizeBytes = typeof o["size_bytes"] === "number" && Number.isInteger(o["size_bytes"]) && o["size_bytes"] >= 0 ? (o["size_bytes"] as number) : undefined;
   const metadata = (o["metadata"] && typeof o["metadata"] === "object" && !Array.isArray(o["metadata"])) ? (o["metadata"] as JsonObject) : undefined;
-  return { kind, uriRef, contentHash, mimeType, sizeBytes, metadata };
+  return {
+    kind,
+    uriRef,
+    ...(contentHash !== undefined ? { contentHash } : {}),
+    ...(mimeType !== undefined ? { mimeType } : {}),
+    ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+    ...(metadata !== undefined ? { metadata } : {}),
+  };
 }
 
 function parseEvaluateBody(body: unknown): { decision: "pass" | "fail"; criteriaType: "manual_attestation" | "task_status"; note?: string } {
@@ -545,7 +573,7 @@ function parseEvaluateBody(body: unknown): { decision: "pass" | "fail"; criteria
     throw new DomainError("VALIDATION_ERROR", "criteria_type must be manual_attestation|task_status", 400);
   }
   const note = asOptionalString(o["note"], "note");
-  return { decision: decisionRaw, criteriaType, note };
+  return { decision: decisionRaw, criteriaType, ...(note !== undefined ? { note } : {}) };
 }
 
 const TASK_PATHS: Record<string, TaskStatus[]> = {
@@ -703,7 +731,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
           const result = await db.transaction(async (tx) => {
             await ensureTenant(tx, tenantId);
             const goalId = newId("goal");
-            const goal = await insertGoal(tx, {
+            const goal = await createGoal(tx, {
               id: goalId,
               tenantId,
               projectId: input.projectId ?? null,
@@ -714,7 +742,6 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               successCriteria: input.successCriteria,
               constraints: input.constraints,
               requestedBy: auth.actorId,
-              createdBy: auth.actorId,
             });
 
             let plan: PlanRow | undefined;
@@ -722,7 +749,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             if (input.createInitialPlan) {
               const planId = newId("plan");
               assertGoalTransition("draft", "planned");
-              plan = await insertPlan(tx, {
+              plan = await createPlan(tx, {
                 id: planId,
                 tenantId,
                 goalId,
@@ -739,7 +766,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               await setGoalCurrentPlan(tx, tenantId, goalId, planId);
 
               for (const t of (input.plan?.tasks ?? [])) {
-                const task = await insertTask(tx, {
+                const task = await createTask(tx, {
                   id: newId("task"),
                   tenantId,
                   goalId,
@@ -833,7 +860,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               const goal = await ensureGoalPlanCompatible(tx, tenantId, goalId);
               const version = await getNextPlanVersion(tx, tenantId, goalId);
               const planId = newId("plan");
-              const plan = await insertPlan(tx, {
+              const plan = await createPlan(tx, {
                 id: planId,
                 tenantId,
                 goalId: goal.id,
@@ -858,7 +885,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
 
               const tasks: TaskRow[] = [];
               for (const t of (input.tasks ?? [])) {
-                const task = await insertTask(tx, {
+                const task = await createTask(tx, {
                   id: newId("task"),
                   tenantId,
                   goalId: goal.id,
@@ -920,7 +947,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               if (!plan) throw new DomainError("NOT_FOUND", "Plan not found", 404);
               const goal = await getGoalById(tx, tenantId, plan.goal_id);
               if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
-              const task = await insertTask(tx, {
+              const task = await createTask(tx, {
                 id: newId("task"),
                 tenantId,
                 goalId: plan.goal_id,
@@ -977,7 +1004,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               if (!planId) throw new DomainError("VALIDATION_ERROR", "Goal has no plan; create a plan first", 400);
               const plan = await getPlanById(tx, tenantId, planId);
               if (!plan) throw new DomainError("NOT_FOUND", "Plan not found", 404);
-              const task = await insertTask(tx, {
+              const task = await createTask(tx, {
                 id: newId("task"),
                 tenantId,
                 goalId,
