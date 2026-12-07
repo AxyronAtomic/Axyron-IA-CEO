@@ -50,6 +50,7 @@ import {
   updateGoalStatus,
   updatePlanStatus,
   updateTaskStatus,
+  ph,
 } from "@axyron/db";
 import {
   AuthError,
@@ -182,10 +183,45 @@ function errBody(err: unknown, requestId: string, correlationId: string): { stat
   };
 }
 
-async function ensureTenant(db: DbClient | TxClient, tenantId: string, name = "Local Owner Tenant"): Promise<void> {
+async function ensureTenant(
+  db: DbClient | TxClient,
+  tenantId: string,
+  opts: { name?: string; ownerUserId?: string; ownerEmail?: string } = {},
+): Promise<void> {
+  const name = opts.name ?? "Local Owner Tenant";
+  const ownerUserId = opts.ownerUserId ?? null;
+  const ownerEmail = opts.ownerEmail ?? "owner@local.axyron";
+
   const existing = await getTenantById(db, tenantId);
   if (!existing) {
-    await createTenant(db, { id: tenantId, name, ownerUserId: null, config: { bootstrap: true } });
+    await createTenant(db, { id: tenantId, name, ownerUserId, config: { bootstrap: true } });
+  }
+
+  if (ownerUserId) {
+    const userRes = await db.query<{ id: string }>(
+      `SELECT id FROM users WHERE id = ${ph(db.kind, 1)} LIMIT 1`,
+      [ownerUserId],
+    );
+    if (!userRes.rows[0]) {
+      const now = nowIso();
+      await db.query(
+        `INSERT INTO users (id, email, display_name, password_hash, status, created_at)
+         VALUES (${ph(db.kind, 1)}, ${ph(db.kind, 2)}, ${ph(db.kind, 3)}, ${ph(db.kind, 4)}, ${ph(db.kind, 5)}, ${ph(db.kind, 6)})`,
+        [ownerUserId, ownerEmail, "Local Owner", null, "active", now],
+      );
+    }
+
+    const memRes = await db.query<{ id: string }>(
+      `SELECT id FROM memberships WHERE tenant_id = ${ph(db.kind, 1)} AND user_id = ${ph(db.kind, 2)} LIMIT 1`,
+      [tenantId, ownerUserId],
+    );
+    if (!memRes.rows[0]) {
+      await db.query(
+        `INSERT INTO memberships (id, tenant_id, user_id, role, status, created_at)
+         VALUES (${ph(db.kind, 1)}, ${ph(db.kind, 2)}, ${ph(db.kind, 3)}, ${ph(db.kind, 4)}, ${ph(db.kind, 5)}, ${ph(db.kind, 6)})`,
+        [newId("mbr"), tenantId, ownerUserId, "owner", "active", nowIso()],
+      );
+    }
   }
 }
 
@@ -739,7 +775,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
           const input = parseGoalCreateBody(body);
 
           const result = await db.transaction(async (tx) => {
-            await ensureTenant(tx, tenantId);
+            await ensureTenant(tx, tenantId, { ownerUserId: auth.actorId, ownerEmail: auth.email });
             const goalId = newId("goal");
             const goal = await createGoal(tx, {
               id: goalId,
@@ -867,7 +903,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             const input = parsePlanCreateBody(body);
 
             const result = await db.transaction(async (tx) => {
-              await ensureTenant(tx, tenantId);
+              await ensureTenant(tx, tenantId, { ownerUserId: auth.actorId, ownerEmail: auth.email });
               const goal = await ensureGoalPlanCompatible(tx, tenantId, goalId);
               const version = await getNextPlanVersion(tx, tenantId, goalId);
               const planId = newId("plan");
