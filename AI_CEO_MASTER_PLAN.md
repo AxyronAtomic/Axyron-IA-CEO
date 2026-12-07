@@ -87,7 +87,7 @@ Servicio común para todas las empresas: Voice/Audio (TTS, STT, locución, edici
 ## 9. Metodología de trabajo
 - Trabajar directamente en `main`; no crear ramas salvo autorización expresa posterior.
 - No crear copias de seguridad sin petición expresa.
-- No usar GitHub Actions antes de completar una carrera entera y obtener autorización de acuerdo con las reglas del propietario.
+- CI/CD con GitHub Actions desbloqueado por mandato del propietario (2026-12-06): las pruebas, ejecuciones y trabajos de validación se realizan con GitHub Actions; workflows mínimos, auditables y sin secretos hardcodeados.
 - Antes de implementar: inspeccionar repositorio, entorno, restricciones, tecnologías existentes y estado real. No asumir hosting, proveedor de modelos, base de datos o stack sin decisión/inspección.
 - Una carrera por vez. Completar implementación, integración, verificación, documentación, seguridad y criterios de aceptación antes de pasar a la siguiente; solicitar aceptación del propietario.
 - Mantener README y PROGRESS actualizados solo con resultados comprobados.

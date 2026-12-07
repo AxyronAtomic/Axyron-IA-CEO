@@ -1,0 +1,20 @@
+{
+  "name": "@axyron/db",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@axyron/domain": "0.1.0",
+    "@axyron/config": "0.1.0",
+    "@axyron/observability": "0.1.0"
+  },
+  "optionalDependencies": {
+    "pg": "^8.13.1"
+  }
+}

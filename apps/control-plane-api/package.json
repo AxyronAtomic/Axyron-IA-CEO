@@ -1,0 +1,22 @@
+{
+  "name": "@axyron/control-plane-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@axyron/config": "0.1.0",
+    "@axyron/observability": "0.1.0",
+    "@axyron/domain": "0.1.0",
+    "@axyron/contracts": "0.1.0",
+    "@axyron/db": "0.1.0",
+    "@axyron/queue": "0.1.0",
+    "@axyron/security": "0.1.0",
+    "@axyron/application": "0.1.0"
+  }
+}

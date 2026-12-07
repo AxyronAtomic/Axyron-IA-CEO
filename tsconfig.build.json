@@ -1,0 +1,14 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/config" },
+    { "path": "packages/observability" },
+    { "path": "packages/domain" },
+    { "path": "packages/contracts" },
+    { "path": "packages/db" },
+    { "path": "packages/queue" },
+    { "path": "packages/security" },
+    { "path": "packages/application" },
+    { "path": "apps/control-plane-api" }
+  ]
+}

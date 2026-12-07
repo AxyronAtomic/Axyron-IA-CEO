@@ -1,0 +1,33 @@
+{
+  "name": "axyron-ai-ceo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AXYRON AI CEO - Autonomous AI Executive Platform (MVP bootstrap)",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json && node ./infra/scripts/copy-migrations.mjs",
+    "clean": "rm -rf apps/*/dist packages/*/dist",
+    "typecheck": "tsc -b tsconfig.build.json --pretty false",
+    "test": "node --experimental-sqlite --experimental-strip-types --test \"packages/*/tests/*.test.ts\" \"apps/*/tests/*.test.ts\"",
+    "test:integration": "node --experimental-sqlite --experimental-strip-types --test \"packages/*/tests/*.integration.test.ts\" \"apps/*/tests/*.integration.test.ts\"",
+    "migrate": "node --experimental-sqlite --experimental-strip-types ./infra/scripts/migrate.ts",
+    "dev": "node --experimental-sqlite --experimental-strip-types ./apps/control-plane-api/src/main.ts",
+    "start": "node ./apps/control-plane-api/dist/main.js",
+    "lint": "node ./infra/scripts/check-no-secrets.mjs && echo \"lint: basic checks passed\"",
+    "migrate:compiled": "node --experimental-sqlite ./infra/scripts/migrate.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  },
+  "optionalDependencies": {
+    "pg": "^8.13.1"
+  }
+}

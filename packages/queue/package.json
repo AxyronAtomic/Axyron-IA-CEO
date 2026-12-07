@@ -1,0 +1,17 @@
+{
+  "name": "@axyron/queue",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@axyron/domain": "0.1.0",
+    "@axyron/db": "0.1.0",
+    "@axyron/observability": "0.1.0"
+  }
+}

@@ -3,7 +3,7 @@
 ## Reglas del propietario
 - Trabajar directamente sobre `main`; no crear ramas sin autorización expresa.
 - No crear copias de seguridad sin petición expresa.
-- No activar GitHub Actions antes de completar una carrera entera y obtener autorización.
+- CI/CD con GitHub Actions **desbloqueado por mandato del propietario (2026-12-06)**: las pruebas, ejecuciones y trabajos de validación se realizan con GitHub Actions (`.github/workflows/`), con workflows mínimos, auditables y sin secretos hardcodeados.
 - Mantener este proyecto separado de AXYRON ATOMIC y AXYRON-Cyber-Core.
 - No recortar el alcance, pero documentar límites técnicos, costes, seguridad y dependencias reales.
 
