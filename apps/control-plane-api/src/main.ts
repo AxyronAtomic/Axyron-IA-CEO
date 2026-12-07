@@ -18,6 +18,7 @@ import {
 import {
   type AnyDb,
   type DbClient,
+  type TxClient,
   type EvidenceRow,
   type GoalRow,
   type PlanRow,
@@ -180,7 +181,7 @@ function errBody(err: unknown, requestId: string, correlationId: string): { stat
   };
 }
 
-async function ensureTenant(db: DbClient, tenantId: string, name = "Local Owner Tenant"): Promise<void> {
+async function ensureTenant(db: DbClient | TxClient, tenantId: string, name = "Local Owner Tenant"): Promise<void> {
   const existing = await getTenantById(db, tenantId);
   if (!existing) {
     await createTenant(db, { id: tenantId, name, ownerUserId: null, config: { bootstrap: true } });
@@ -188,7 +189,7 @@ async function ensureTenant(db: DbClient, tenantId: string, name = "Local Owner 
 }
 
 async function recordMutationSideEffects(
-  db: DbClient,
+  db: DbClient | TxClient,
   input: {
     tenantId: string;
     actor: AuthContext;
@@ -363,7 +364,7 @@ interface IdempotencyContext {
 }
 
 async function maybeReplayIdempotent(
-  db: DbClient,
+  db: DbClient | TxClient,
   tenantId: string,
   actorId: string,
   idem: IdempotencyContext | null,
@@ -381,7 +382,7 @@ async function maybeReplayIdempotent(
 }
 
 async function storeIdempotent(
-  db: DbClient,
+  db: DbClient | TxClient,
   tenantId: string,
   actorId: string,
   idem: IdempotencyContext | null,
@@ -576,7 +577,7 @@ function pathForTask(from: TaskStatus, to: TaskStatus): TaskStatus[] {
 }
 
 async function transitionTaskBySteps(
-  db: DbClient,
+  db: DbClient | TxClient,
   tenantId: string,
   taskId: string,
   current: TaskStatus,
@@ -599,7 +600,7 @@ async function transitionTaskBySteps(
   return row;
 }
 
-async function ensureGoalPlanCompatible(db: DbClient, tenantId: string, goalId: string): Promise<GoalRow> {
+async function ensureGoalPlanCompatible(db: DbClient | TxClient, tenantId: string, goalId: string): Promise<GoalRow> {
   const goal = await getGoalById(db, tenantId, goalId);
   if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
   // allow plan creation from these states; transition goal to planned when needed

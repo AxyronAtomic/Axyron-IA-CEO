@@ -11,6 +11,7 @@ export interface DbClient {
 }
 
 export interface TxClient {
+  readonly kind: "sqlite" | "pg";
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<QueryResult<T>>;
   exec(sql: string): Promise<void>;
 }

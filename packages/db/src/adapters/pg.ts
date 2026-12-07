@@ -63,6 +63,7 @@ export class PgDb implements TransactionalDb {
     try {
       await client.query("BEGIN");
       const tx: TxClient = {
+        kind: this.kind,
         query: async <R = Record<string, unknown>>(sql: string, params?: unknown[]) => {
           const res = await client.query(sql, params ?? []);
           return { rows: (res.rows as R[]) ?? [], rowCount: res.rowCount ?? (res.rows?.length ?? 0) };

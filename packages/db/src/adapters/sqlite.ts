@@ -48,6 +48,7 @@ export class SqliteDb implements TransactionalDb {
   async transaction<T>(fn: (tx: TxClient) => Promise<T>): Promise<T> {
     this.db.exec("BEGIN IMMEDIATE");
     const tx: TxClient = {
+      kind: this.kind,
       query: <R = Record<string, unknown>>(sql: string, params?: unknown[]) => this.query<R>(sql, params),
       exec: (sql: string) => this.exec(sql),
     };

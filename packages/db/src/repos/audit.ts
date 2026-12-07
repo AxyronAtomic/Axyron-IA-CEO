@@ -1,4 +1,4 @@
-import type { DbClient } from "../types.ts";
+import type { DbLike as DbClient } from "./common.ts";
 import { jsonParam, nowIso, parseJson, ph } from "./common.ts";
 
 export type AuditAuthorization = "allow" | "deny" | "require_approval" | "not_applicable";
