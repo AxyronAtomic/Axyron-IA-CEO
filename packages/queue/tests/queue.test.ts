@@ -28,7 +28,7 @@ class InMemoryOutboxStore implements OutboxStore<TestPayload> {
     availableAt?: Date;
     now?: Date;
   }): OutboxRecord<TestPayload> {
-    const now = input.now ?? new Date();
+    const now = input.now ?? new Date("2026-01-01T00:00:00Z");
     const rec: OutboxRecord<TestPayload> = {
       id: `outbox_${++this.seq}`,
       eventId: input.eventId,

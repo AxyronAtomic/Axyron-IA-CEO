@@ -155,7 +155,9 @@ const HIGH_IMPACT_RULES: readonly HighImpactRule[] = [
   {
     id: "high_impact.sensitive_publication",
     reason: "Sensitive publication requires approval",
-    match: (a) => /(^|\.)(publish|publication)(\.|$)/.test(a.type) && (a.category === "sensitive_publication" || a.type.includes("sensitive") || a.metadata["sensitive"] === true),
+    match: (a) =>
+      /(^|[._-])(publish|publication)([._-]|$)/.test(a.type) &&
+      (a.category === "sensitive_publication" || a.type.includes("sensitive") || a.metadata["sensitive"] === true),
   },
   {
     id: "high_impact.mass_communications",
