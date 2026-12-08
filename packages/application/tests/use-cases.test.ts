@@ -21,8 +21,8 @@ import {
   type TaskRepositoryPort,
   type UnitOfWorkPort,
 } from "../src/index.ts";
-import { DomainError } from "../../domain/src/index.ts";
-import type { ApprovalRequest, Evidence, Goal, OutboxEventRecord, Plan, Task } from "../../domain/src/index.ts";
+import { DomainError } from "@axyron/domain";
+import type { ApprovalRequest, Evidence, Goal, OutboxEventRecord, Plan, Task } from "@axyron/domain";
 
 class FakeClock implements ClockPort {
   private t = 0;
