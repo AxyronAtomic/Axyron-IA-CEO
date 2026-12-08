@@ -15,6 +15,7 @@ Registro de decisiones arquitectónicas de la Carrera 01. Formato basado en ADR 
 | [ADR-007](ADR-007-observability-and-audit.md) | Observabilidad, trazabilidad y auditoría append-only | Propuesta (Carrera 01) | 2026-12-06 |
 | [ADR-008](ADR-008-technology-decisions-pending.md) | Decisiones tecnológicas pendientes (stack/infra) | Parcialmente resuelto para MVP por propuesta ADR-009; pendiente aceptación | 2026-12-06 (act. 2026-12-06) |
 | [ADR-009](ADR-009-mvp-runtime-stack-proposal.md) | Stack MVP runtime local-first (C02/C03/C04) | **Propuesta para aceptación** | 2026-12-06 |
+| [ADR-010](ADR-010-outbox-worker-and-approvals-runtime.md) | Outbox transaccional, worker in-process y runtime de aprobaciones | Implementada (Fase 1b); pendiente validación end-to-end | 2026-12-08 |
 
 ## Convenciones
 - Estados: `Propuesta`, `Aceptada`, `Rechazada`, `Sustituida`, `PENDIENTE`.

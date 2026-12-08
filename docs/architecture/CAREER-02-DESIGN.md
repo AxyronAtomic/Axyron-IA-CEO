@@ -789,6 +789,27 @@ Reglas por defecto (MVP, configurables por tenant):
 
 > Solo ejecutar tras aceptación explícita del propietario del diseño y del ADR-009.
 
+### Fase 1b implementada (módulos) — 2026-12-08
+
+> Alcance: módulos de librería presentes en el repo, con tests locales por paquete. Esto **no** cierra criterios de aceptación de C02 ni implica integración end-to-end; el estado de CI no se declara aquí.
+
+| Paquete | Módulos | Qué cubre |
+|---|---|---|
+| `packages/domain` | `primitives`, `state-machines`, `criteria`, `entities`, `events`, `outbox`, `commands` | IDs, errores y tenant guards; hash canónico de payload; máquinas de estado goal/plan/task/approval; evaluación de criterios de éxito; entidades y evaluaciones; envelope `event.v1`; registros de outbox; validación de comandos. |
+| `packages/queue` | `OutboxDispatcher`, `WorkerRuntime`, puertos `OutboxStore`, `JobHandler`, `Queue`, `Worker` | Claim por lote con lease, routing por `event_type`, idempotencia por `eventId`, retry con backoff exponencial, dead-letter, heartbeat y parada graceful. |
+| `packages/security` | `evaluatePolicy`/`evaluate`, `detectHighImpact`, `HIGH_IMPACT_CATEGORIES`; approvals (`ApprovalStore`, create/approve/reject/expire) | Policy determinista: deny sin auth y cross-tenant, require_approval para alto impacto, default seguro; aprobaciones con payload-hash binding, tenant scope, comprobación de pendiente/expiración. |
+| `packages/application` | Puertos (`ClockPort`, `IdPort`, `OutboxPort`, repositorios, `PolicyPort`, `UnitOfWorkPort`) + use-cases `createGoal`, `createPlanForGoal`, `createTask`, `attachEvidence`, `evaluateTask`, `evaluateGoal`, `requestApproval`, `replanGoal` | Casos de uso OODA deterministas sobre puertos, sin acceso directo a DB. |
+| `packages/db` | Migración `003_outbox_worker` (PG/SQLite) + repos `approvals.ts`, `outbox-worker.ts` | Columnas de lease/retry (`max_attempts`, `locked_at`, `locked_by`, `last_error`, `processed_at`) e índice de lock; adaptadores de los puertos de queue y approvals con tenant scoping. |
+
+**Pendiente (no implementado o no verificado):**
+
+- Integración API/DB end-to-end: `WorkerRuntime` y los endpoints de approvals/policy no están cableados en `apps/control-plane-api`; el flujo use-case → repo → outbox → worker no está probado de punta a punta.
+- Tests E2E de Fase 5: goal→plan→task→evidence→evaluate→complete; require_approval→approve/reject; retry→dead_letter→replan; negativos cross-tenant.
+- Criterios de aceptación / Definición de Done de C02: **sin cerrar**.
+- Estado CI: no declarado; C02 sigue en curso.
+
+**Evidencia local disponible:** tests por paquete en `packages/{domain,queue,security,application,db}/tests/` y `apps/control-plane-api/tests/`; comandos raíz `npm test` y `npm run test:integration` (`package.json`). Los resultados de ejecución no se afirman en este documento.
+
 ### Fase 0 — Bootstrap (prerrequisito)
 | # | Tarea | Archivos/área | Verificación | Done |
 |---|---|---|---|---|
