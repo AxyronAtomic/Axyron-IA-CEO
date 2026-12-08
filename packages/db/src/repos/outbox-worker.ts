@@ -303,22 +303,22 @@ export async function isOutboxEventProcessed(db: DbClient, eventId: string, tena
  * Tenant scope is optional but recommended; pass tenantId to avoid cross-tenant claims.
  */
 export function createDbOutboxWorkerStore(db: DbClient | (DbClient & Partial<TransactionalDb>), opts?: { tenantId?: string }) {
-  const tenantId = opts?.tenantId;
+  const tenantScope: { tenantId?: string } = opts?.tenantId === undefined ? {} : { tenantId: opts.tenantId };
   return {
     async claimPending(params: { workerId: string; limit: number; leaseMs: number; now: Date }) {
-      return claimPendingOutboxEvents(db, { ...params, tenantId });
+      return claimPendingOutboxEvents(db, { ...params, ...tenantScope });
     },
     async markDone(params: { id: string; workerId: string; now: Date }) {
-      return markOutboxEventDone(db, { ...params, tenantId });
+      return markOutboxEventDone(db, { ...params, ...tenantScope });
     },
     async markFailed(params: { id: string; workerId: string; now: Date; error: string; deadLetter: boolean; nextAvailableAt: Date }) {
-      return markOutboxEventFailed(db, { ...params, tenantId });
+      return markOutboxEventFailed(db, { ...params, ...tenantScope });
     },
     async heartbeat(params: { workerId: string; leaseMs: number; now: Date; ids?: string[] }) {
-      await heartbeatOutboxEvents(db, { ...params, tenantId });
+      await heartbeatOutboxEvents(db, { ...params, ...tenantScope });
     },
     async isEventProcessed(eventId: string) {
-      return isOutboxEventProcessed(db, eventId, tenantId);
+      return isOutboxEventProcessed(db, eventId, opts?.tenantId);
     },
   };
 }
