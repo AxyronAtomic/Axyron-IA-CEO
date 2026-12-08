@@ -73,7 +73,7 @@ class InMemoryPlans implements PlanRepositoryPort {
     return structuredClone(p);
   }
   async listByGoal(tenantId: string, goalId: string): Promise<Plan[]> {
-    return [...this.items.values()].filter((p) => p.tenant_id === tenantId && p.goal_id === goalId).map(structuredClone);
+    return [...this.items.values()].filter((p) => p.tenant_id === tenantId && p.goal_id === goalId).map((p) => structuredClone(p));
   }
   async save(plan: Plan): Promise<void> {
     this.items.set(plan.plan_id, structuredClone(plan));
@@ -88,10 +88,10 @@ class InMemoryTasks implements TaskRepositoryPort {
     return structuredClone(t);
   }
   async listByPlan(tenantId: string, planId: string): Promise<Task[]> {
-    return [...this.items.values()].filter((t) => t.tenant_id === tenantId && t.plan_id === planId).map(structuredClone);
+    return [...this.items.values()].filter((t) => t.tenant_id === tenantId && t.plan_id === planId).map((t) => structuredClone(t));
   }
   async listByGoal(tenantId: string, goalId: string): Promise<Task[]> {
-    return [...this.items.values()].filter((t) => t.tenant_id === tenantId && t.goal_id === goalId).map(structuredClone);
+    return [...this.items.values()].filter((t) => t.tenant_id === tenantId && t.goal_id === goalId).map((t) => structuredClone(t));
   }
   async save(task: Task): Promise<void> {
     this.items.set(task.task_id, structuredClone(task));
@@ -101,10 +101,10 @@ class InMemoryTasks implements TaskRepositoryPort {
 class InMemoryEvidence implements EvidenceRepositoryPort {
   public items: Evidence[] = [];
   async listByTask(tenantId: string, taskId: string): Promise<Evidence[]> {
-    return this.items.filter((e) => e.tenant_id === tenantId && e.task_id === taskId).map(structuredClone);
+    return this.items.filter((e) => e.tenant_id === tenantId && e.task_id === taskId).map((e) => structuredClone(e));
   }
   async listByGoal(tenantId: string, goalId: string): Promise<Evidence[]> {
-    return this.items.filter((e) => e.tenant_id === tenantId && e.goal_id === goalId).map(structuredClone);
+    return this.items.filter((e) => e.tenant_id === tenantId && e.goal_id === goalId).map((e) => structuredClone(e));
   }
   async save(evidence: Evidence): Promise<void> {
     this.items.push(structuredClone(evidence));

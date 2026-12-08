@@ -132,17 +132,19 @@ async function selectCandidates(db: DbClient, params: ClaimPendingParams): Promi
   const limit = Math.max(0, Math.floor(params.limit));
   if (limit === 0) return [];
 
-  const tenantClause = params.tenantId ? ` AND tenant_id = ${ph(db.kind, 4)}` : "";
-  const args: unknown[] = [now, now, leaseCutoff];
+  const tenantClause = params.tenantId ? ` AND tenant_id = ${ph(db.kind, 5)}` : "";
+  // Args are appended in textual placeholder order: SQLite '?' is positional, so each
+  // occurrence (even of the same logical value) needs its own argument.
+  const args: unknown[] = [now, leaseCutoff, leaseCutoff, now];
   if (params.tenantId) args.push(params.tenantId);
   args.push(limit);
-  const limitPh = ph(db.kind, params.tenantId ? 5 : 4);
+  const limitPh = ph(db.kind, params.tenantId ? 6 : 5);
 
   // Dispatchable: pending/failed retryable and due, OR stale leased pending (expired lease)
   const sql = `SELECT * FROM outbox_events
     WHERE (
-      (status IN ('pending','failed') AND available_at <= ${ph(db.kind, 1)} AND (locked_by IS NULL OR locked_at IS NULL OR locked_at <= ${ph(db.kind, 3)}))
-      OR (status = 'pending' AND locked_by IS NOT NULL AND locked_at IS NOT NULL AND locked_at <= ${ph(db.kind, 3)} AND available_at <= ${ph(db.kind, 2)})
+      (status IN ('pending','failed') AND available_at <= ${ph(db.kind, 1)} AND (locked_by IS NULL OR locked_at IS NULL OR locked_at <= ${ph(db.kind, 2)}))
+      OR (status = 'pending' AND locked_by IS NOT NULL AND locked_at IS NOT NULL AND locked_at <= ${ph(db.kind, 3)} AND available_at <= ${ph(db.kind, 4)})
     )${tenantClause}
     ORDER BY available_at ASC
     LIMIT ${limitPh}`;
@@ -226,14 +228,14 @@ export async function markOutboxEventDone(db: DbClient, params: MarkDoneParams):
 export async function markOutboxEventFailed(db: DbClient, params: MarkFailedParams): Promise<void> {
   const next = toIso(params.nextAvailableAt);
   if (params.deadLetter) {
-    const args: unknown[] = [params.error, next, params.id, params.workerId];
+    const args: unknown[] = [params.error, next, next, params.id, params.workerId];
     if (params.tenantId) args.push(params.tenantId);
-    const tenantPh = params.tenantId ? ` AND tenant_id = ${ph(db.kind, 5)}` : "";
+    const tenantPh = params.tenantId ? ` AND tenant_id = ${ph(db.kind, 6)}` : "";
     await db.query(
       `UPDATE outbox_events
        SET status = 'dead_letter', last_error = ${ph(db.kind, 1)}, available_at = ${ph(db.kind, 2)},
-           locked_at = NULL, locked_by = NULL, processed_at = COALESCE(processed_at, ${ph(db.kind, 2)})
-       WHERE id = ${ph(db.kind, 3)} AND (locked_by = ${ph(db.kind, 4)} OR locked_by IS NULL)${tenantPh}`,
+           locked_at = NULL, locked_by = NULL, processed_at = COALESCE(processed_at, ${ph(db.kind, 3)})
+       WHERE id = ${ph(db.kind, 4)} AND (locked_by = ${ph(db.kind, 5)} OR locked_by IS NULL)${tenantPh}`,
       args,
     );
     return;
