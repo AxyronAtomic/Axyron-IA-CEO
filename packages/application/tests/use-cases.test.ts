@@ -26,7 +26,10 @@ import type { ApprovalRequest, Evidence, Goal, OutboxEventRecord, Plan, Task } f
 
 class FakeClock implements ClockPort {
   private t = 0;
-  constructor(private readonly base = "2026-01-01T00:00:00.000Z") {}
+  private readonly base: string;
+  constructor(base = "2026-01-01T00:00:00.000Z") {
+    this.base = base;
+  }
   nowIso(): string {
     // deterministic increasing timestamps
     const d = new Date(this.base);
@@ -127,7 +130,10 @@ class NoopUow implements UnitOfWorkPort {
 }
 
 class FakePolicy implements PolicyPort {
-  constructor(private readonly reason: string | null = "approval required by policy") {}
+  private readonly reason: string | null;
+  constructor(reason: string | null = "approval required by policy") {
+    this.reason = reason;
+  }
   async requiresApproval(): Promise<string | null> {
     return this.reason;
   }
