@@ -10,6 +10,8 @@ export * from "./repos/goals.ts";
 export * from "./repos/tasks.ts";
 export * from "./repos/audit.ts";
 export * from "./repos/outbox.ts";
+export * from "./repos/outbox-worker.ts";
 export * from "./repos/evidence.ts";
 export * from "./repos/decisions.ts";
+export * from "./repos/approvals.ts";
 export * from "./repos/idempotency.ts";
