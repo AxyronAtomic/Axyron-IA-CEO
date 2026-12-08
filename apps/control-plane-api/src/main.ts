@@ -17,6 +17,13 @@ import {
   type TaskStatus,
 } from "@axyron/domain";
 import {
+  createPlanForGoal,
+  evaluateGoal,
+  evaluateTask,
+  replanGoal,
+  requestApproval,
+} from "@axyron/application";
+import {
   type AnyDb,
   type DbClient,
   type TxClient,
@@ -26,6 +33,7 @@ import {
   type TaskRow,
   createTenant,
   enqueueOutboxEvent,
+  getApprovalRequestById,
   getGoalById,
   getIdempotencyKey,
   getNextPlanVersion,
@@ -55,11 +63,14 @@ import {
 import {
   AuthError,
   LocalOwnerIdentityProvider,
+  approveApprovalRequest,
   assertTenantAccess,
   parseBearerAuthorization,
+  rejectApprovalRequest,
   type AuthContext,
   type IdentityProvider,
 } from "@axyron/security";
+import { createDbApplicationPorts, createDbApprovalStore } from "./application-runtime.ts";
 
 export interface ApiServerOptions {
   config?: AppConfig;
@@ -284,6 +295,45 @@ async function recordMutationSideEffects(
   });
 }
 
+/** Audit-only side effect for mutations whose domain outbox events are emitted by a use case. */
+async function recordAuditOnly(
+  db: DbClient | TxClient,
+  input: {
+    tenantId: string;
+    actor: AuthContext;
+    action: string;
+    targetType: string;
+    targetId: string;
+    correlationId: string;
+    requestId: string;
+    outcome?: "success" | "failure" | "blocked" | "pending";
+    payload?: JsonObject;
+  },
+): Promise<void> {
+  await insertAuditEvent(db, {
+    id: newId("aud"),
+    tenantId: input.tenantId,
+    occurredAt: nowIso(),
+    actorType: input.actor.actorType,
+    actorId: input.actor.actorId,
+    action: input.action,
+    targetType: input.targetType,
+    targetId: input.targetId,
+    authorization: "allow",
+    outcome: input.outcome ?? "success",
+    correlationId: input.correlationId,
+    causationId: null,
+    requestId: input.requestId,
+    evidenceRef: null,
+    payload: input.payload ?? {},
+  });
+}
+
+function publicGoalConstraints(constraints: Record<string, unknown>): Record<string, unknown> {
+  const { _application: _internal, ...rest } = constraints;
+  return rest;
+}
+
 function goalSummary(row: GoalRow) {
   return {
     id: row.id,
@@ -293,7 +343,7 @@ function goalSummary(row: GoalRow) {
     status: row.status,
     priority: row.priority,
     success_criteria: row.success_criteria,
-    constraints: row.constraints,
+    constraints: publicGoalConstraints(row.constraints),
     current_plan_id: row.current_plan_id,
     context_summary: row.context_summary,
     created_at: row.created_at,
@@ -902,6 +952,42 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
             const input = parsePlanCreateBody(body);
 
+            // Compatible case (initial plan for a draft goal, no tasks/assumptions/risk overrides):
+            // delegate to the application use case `createPlanForGoal`. Everything else keeps
+            // the legacy contract (plan versions, inline tasks, assumptions, risk level).
+            const routingGoal = await getGoalById(db, tenantId, goalId);
+            if (!routingGoal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+            const useApplicationEngine =
+              routingGoal.status === "draft" &&
+              input.tasks === undefined &&
+              input.assumptions === undefined &&
+              input.riskLevel === "low";
+            if (useApplicationEngine) {
+              const ports = createDbApplicationPorts(db, {
+                tenantId,
+                actorId: auth.actorId,
+                actorType: auth.actorType,
+              });
+              const applied = await createPlanForGoal(
+                { goals: ports.goals, plans: ports.plans, outbox: ports.outbox, clock: ports.clock, ids: ports.ids, uow: ports.uow },
+                { tenant_id: tenantId, goal_id: goalId, summary: input.rationale, created_by: auth.actorId },
+              );
+              const planRow = await getPlanById(db, tenantId, applied.plan.plan_id);
+              if (!planRow) throw new DomainError("INTERNAL_ERROR", "Plan not persisted", 500);
+              await recordAuditOnly(db, {
+                tenantId, actor: auth, action: "created", targetType: "plan", targetId: planRow.id,
+                correlationId, requestId, payload: { goal_id: goalId, version: planRow.version, engine: "application" },
+              });
+              const responseBody = {
+                ok: true,
+                data: { plan: planSummary(planRow), tasks: [] },
+                requestId, correlationId,
+              };
+              await storeIdempotent(db, tenantId, auth.actorId, idem, 201, responseBody, "plan", planRow.id);
+              sendJson(res, 201, responseBody, baseHeaders);
+              return;
+            }
+
             const result = await db.transaction(async (tx) => {
               await ensureTenant(tx, tenantId, { ownerUserId: auth.actorId, ownerEmail: auth.subject });
               const goal = await ensureGoalPlanCompatible(tx, tenantId, goalId);
@@ -1241,6 +1327,246 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               correlationId,
             };
             await storeIdempotent(db, tenantId, auth.actorId, idem, 200, responseBody, "task", result.task.id);
+            sendJson(res, 200, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/tasks/:id/evaluate/application (application use case: evaluateTask)
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/tasks/:id/evaluate/application") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const taskId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/tasks/${taskId}/evaluate/application`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const ports = createDbApplicationPorts(db, { tenantId, actorId: auth.actorId, actorType: auth.actorType });
+            const result = await evaluateTask(
+              { tasks: ports.tasks, evidence: ports.evidence, outbox: ports.outbox, clock: ports.clock, ids: ports.ids, uow: ports.uow },
+              { tenant_id: tenantId, task_id: taskId, evaluated_by: auth.actorId },
+            );
+            const taskRow = await getTaskById(db, tenantId, taskId);
+            if (!taskRow) throw new DomainError("INTERNAL_ERROR", "Task not persisted", 500);
+            await recordAuditOnly(db, {
+              tenantId, actor: auth, action: "evaluated", targetType: "task", targetId: taskId,
+              correlationId, requestId,
+              payload: { engine: "application", status: result.task.status, evaluation: result.evaluation.status },
+            });
+            const responseBody = {
+              ok: true,
+              data: { task: taskSummary(taskRow), evaluation: result.evaluation },
+              requestId, correlationId,
+            };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 200, responseBody, "task", taskId);
+            sendJson(res, 200, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/goals/:id/evaluate/application (application use case: evaluateGoal)
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/goals/:id/evaluate/application") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const goalId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/goals/${goalId}/evaluate/application`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const ports = createDbApplicationPorts(db, { tenantId, actorId: auth.actorId, actorType: auth.actorType });
+            const result = await evaluateGoal(
+              { goals: ports.goals, tasks: ports.tasks, evidence: ports.evidence, outbox: ports.outbox, clock: ports.clock, ids: ports.ids, uow: ports.uow },
+              { tenant_id: tenantId, goal_id: goalId, evaluated_by: auth.actorId },
+            );
+            const goalRow = await getGoalById(db, tenantId, goalId);
+            if (!goalRow) throw new DomainError("INTERNAL_ERROR", "Goal not persisted", 500);
+            await recordAuditOnly(db, {
+              tenantId, actor: auth, action: "evaluated", targetType: "goal", targetId: goalId,
+              correlationId, requestId,
+              payload: { engine: "application", status: result.goal.status, task_summary: result.task_summary },
+            });
+            const responseBody = {
+              ok: true,
+              data: { goal: goalSummary(goalRow), evaluation: result.evaluation, task_summary: result.task_summary },
+              requestId, correlationId,
+            };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 200, responseBody, "goal", goalId);
+            sendJson(res, 200, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/goals/:id/replan (application use case: replanGoal)
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/goals/:id/replan") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const goalId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/goals/${goalId}/replan`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const o = asObject(body);
+            const summary = asOptionalString(o["summary"], "summary") ?? asOptionalString(o["rationale"], "rationale");
+            const ports = createDbApplicationPorts(db, { tenantId, actorId: auth.actorId, actorType: auth.actorType });
+            const result = await replanGoal(
+              { goals: ports.goals, plans: ports.plans, outbox: ports.outbox, clock: ports.clock, ids: ports.ids, uow: ports.uow },
+              {
+                tenant_id: tenantId,
+                goal_id: goalId,
+                requested_by: auth.actorId,
+                ...(summary !== undefined ? { summary } : {}),
+              },
+            );
+            const goalRow = await getGoalById(db, tenantId, goalId);
+            const planRow = await getPlanById(db, tenantId, result.new_plan.plan_id);
+            if (!goalRow || !planRow) throw new DomainError("INTERNAL_ERROR", "Replan persistence failed", 500);
+            await recordAuditOnly(db, {
+              tenantId, actor: auth, action: "replanned", targetType: "goal", targetId: goalId,
+              correlationId, requestId,
+              payload: { engine: "application", new_plan_id: planRow.id, superseded_plan_ids: result.superseded_plan_ids },
+            });
+            const responseBody = {
+              ok: true,
+              data: { goal: goalSummary(goalRow), plan: planSummary(planRow), superseded_plan_ids: result.superseded_plan_ids },
+              requestId, correlationId,
+            };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 201, responseBody, "goal", goalId);
+            sendJson(res, 201, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/approvals (application use case: requestApproval)
+        if (method === "POST" && pathname === "/v1/approvals") {
+          const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+          const body = await readJsonBody(req);
+          const idem = getIdempotencyContext(req, "POST /v1/approvals", body);
+          const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+          if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+          const o = asObject(body);
+          const goalId = asOptionalString(o["goal_id"], "goal_id");
+          const taskId = asOptionalString(o["task_id"], "task_id");
+          const reason = asString(o["reason"], "reason");
+          const action = asOptionalString(o["action"], "action") ?? "approval.request";
+          const riskRaw = asOptionalString(o["risk_level"], "risk_level") ?? "medium";
+          if (!["low", "medium", "high"].includes(riskRaw)) {
+            throw new DomainError("VALIDATION_ERROR", "risk_level invalid", 400);
+          }
+          const riskLevel = riskRaw as "low" | "medium" | "high";
+          const ports = createDbApplicationPorts(db, {
+            tenantId, actorId: auth.actorId, actorType: auth.actorType,
+            approvalAction: action, approvalRiskLevel: riskLevel,
+          });
+          const result = await requestApproval(
+            { approvals: ports.approvals, goals: ports.goals, tasks: ports.tasks, policy: ports.policy, outbox: ports.outbox, clock: ports.clock, ids: ports.ids, uow: ports.uow },
+            {
+              tenant_id: tenantId,
+              reason,
+              requested_by: auth.actorId,
+              action,
+              risk_level: riskLevel,
+              ...(goalId !== undefined ? { goal_id: goalId } : {}),
+              ...(taskId !== undefined ? { task_id: taskId } : {}),
+            },
+          );
+          const row = await getApprovalRequestById(db, tenantId, result.approval.approval_request_id);
+          if (!row) throw new DomainError("INTERNAL_ERROR", "Approval request not persisted", 500);
+          await recordAuditOnly(db, {
+            tenantId, actor: auth, action: "requested", targetType: "approval", targetId: row.id,
+            correlationId, requestId,
+            payload: { goal_id: goalId ?? null, task_id: taskId ?? null, action, policy_reason: result.policy_reason },
+          });
+          const responseBody = {
+            ok: true,
+            data: {
+              approval: {
+                id: row.id,
+                tenant_id: row.tenant_id,
+                status: row.status,
+                reason,
+                requested_by: row.requested_by,
+                action_type: row.action_type,
+                risk_level: row.risk_level,
+                subject_type: row.subject_type,
+                subject_id: row.subject_id,
+                goal_id: goalId ?? null,
+                task_id: taskId ?? null,
+                payload_hash: row.payload_hash,
+                created_at: row.created_at,
+              },
+              policy_reason: result.policy_reason,
+              binding_hash: result.binding_hash,
+            },
+            requestId, correlationId,
+          };
+          await storeIdempotent(db, tenantId, auth.actorId, idem, 201, responseBody, "approval", row.id);
+          sendJson(res, 201, responseBody, baseHeaders);
+          return;
+        }
+
+        // --- POST /v1/approvals/:id/decision (security approval helpers)
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/approvals/:id/decision") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const approvalId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/approvals/${approvalId}/decision`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const o = asObject(body);
+            const decisionRaw = asString(o["decision"], "decision");
+            if (!["approve", "approved", "reject", "rejected"].includes(decisionRaw)) {
+              throw new DomainError("VALIDATION_ERROR", "decision must be approve|reject", 400);
+            }
+            const decision: "approve" | "reject" =
+              decisionRaw === "approve" || decisionRaw === "approved" ? "approve" : "reject";
+            const decisionPayloadHash = asString(o["payload_hash"], "payload_hash");
+            const reason = asOptionalString(o["reason"], "reason");
+            const store = createDbApprovalStore(db);
+            const result = decision === "approve"
+              ? await approveApprovalRequest(store, {
+                  tenantId, requestId: approvalId, actorId: auth.actorId,
+                  payloadHash: decisionPayloadHash, ...(reason !== undefined ? { reason } : {}),
+                })
+              : await rejectApprovalRequest(store, {
+                  tenantId, requestId: approvalId, actorId: auth.actorId,
+                  payloadHash: decisionPayloadHash, ...(reason !== undefined ? { reason } : {}),
+                });
+            await db.transaction(async (tx) => {
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "decided", targetType: "approval", targetId: approvalId,
+                correlationId, requestId,
+                payload: { decision: result.decision.decision, decision_id: result.decision.id, request_status: result.request.status },
+                subjectType: "approval", subjectId: approvalId,
+              });
+            });
+            const responseBody = {
+              ok: true,
+              data: {
+                approval: {
+                  id: result.request.id,
+                  tenant_id: result.request.tenantId,
+                  status: result.request.status,
+                  decided_by: result.decision.actorId,
+                  decision_reason: result.decision.reason,
+                  payload_hash: result.request.payloadHash,
+                  decided_at: result.decision.createdAt,
+                },
+                decision: {
+                  id: result.decision.id,
+                  decision: result.decision.decision,
+                  actor_id: result.decision.actorId,
+                  reason: result.decision.reason,
+                  created_at: result.decision.createdAt,
+                },
+              },
+              requestId, correlationId,
+            };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 200, responseBody, "approval", approvalId);
             sendJson(res, 200, responseBody, baseHeaders);
             return;
           }
