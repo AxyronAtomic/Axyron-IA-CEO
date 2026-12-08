@@ -57,7 +57,7 @@ export class OutboxDispatcher<TPayload = unknown> implements Queue {
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly now: () => Date;
-  private readonly onMissingHandler?: (record: OutboxRecord<TPayload>) => void | Promise<void>;
+  private readonly onMissingHandler: ((record: OutboxRecord<TPayload>) => void | Promise<void>) | undefined;
 
   constructor(options: OutboxDispatcherOptions<TPayload>) {
     this.store = options.store;
