@@ -329,6 +329,88 @@ async function recordAuditOnly(
   });
 }
 
+/**
+ * Presents an already-open transaction as a TransactionalDb so repositories that
+ * manage their own transaction join the outer one instead of nesting BEGIN/COMMIT
+ * (not supported by SQLite).
+ */
+function txAsTransactionalDb(tx: TxClient): AnyDb {
+  return {
+    kind: tx.kind,
+    query: <T = Record<string, unknown>>(sql: string, params?: unknown[]) => tx.query<T>(sql, params),
+    exec: (sql: string) => tx.exec(sql),
+    close: async () => {},
+    transaction: async <T>(fn: (client: TxClient) => Promise<T>): Promise<T> => fn(tx),
+  };
+}
+
+interface ApprovalContinuation {
+  targetType: "goal" | "task";
+  targetId: string;
+  fromStatus: string;
+  toStatus: string;
+}
+
+/**
+ * Continues the goal/task flow after an approval decision.
+ *
+ * Only entities currently in `pending_approval` are transitioned:
+ * - approve: goal -> planned, task -> ready
+ * - reject:  goal -> rejected, task -> rejected
+ *
+ * Any other (or missing) entity status is a no-op so the approval decision itself
+ * still succeeds. Returns the applied transition, if any.
+ */
+async function continueApprovalSubject(
+  db: DbClient | TxClient,
+  input: {
+    tenantId: string;
+    approvalId: string;
+    approval: { subjectType: string; subjectId: string };
+    decision: "approve" | "reject";
+    actor: AuthContext;
+    correlationId: string;
+    requestId: string;
+  },
+): Promise<ApprovalContinuation | null> {
+  const { tenantId, approval, decision } = input;
+  if (approval.subjectType !== "goal" && approval.subjectType !== "task") return null;
+
+  let continuation: ApprovalContinuation;
+  if (approval.subjectType === "goal") {
+    const goal = await getGoalById(db, tenantId, approval.subjectId);
+    if (!goal || goal.status !== "pending_approval") return null;
+    const nextStatus: GoalStatus = decision === "approve" ? "planned" : "rejected";
+    assertGoalTransition(goal.status, nextStatus);
+    await updateGoalStatus(db, tenantId, goal.id, nextStatus);
+    continuation = { targetType: "goal", targetId: goal.id, fromStatus: goal.status, toStatus: nextStatus };
+  } else {
+    const task = await getTaskById(db, tenantId, approval.subjectId);
+    if (!task || task.status !== "pending_approval") return null;
+    const nextStatus: TaskStatus = decision === "approve" ? "ready" : "rejected";
+    assertTaskTransition(task.status, nextStatus);
+    await updateTaskStatus(db, tenantId, task.id, nextStatus);
+    continuation = { targetType: "task", targetId: task.id, fromStatus: task.status, toStatus: nextStatus };
+  }
+
+  await recordAuditOnly(db, {
+    tenantId,
+    actor: input.actor,
+    action: decision === "approve" ? "approved" : "rejected",
+    targetType: continuation.targetType,
+    targetId: continuation.targetId,
+    correlationId: input.correlationId,
+    requestId: input.requestId,
+    payload: {
+      approval_id: input.approvalId,
+      decision,
+      from_status: continuation.fromStatus,
+      to_status: continuation.toStatus,
+    },
+  });
+  return continuation;
+}
+
 function publicGoalConstraints(constraints: Record<string, unknown>): Record<string, unknown> {
   const { _application: _internal, ...rest } = constraints;
   return rest;
@@ -1526,23 +1608,29 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               decisionRaw === "approve" || decisionRaw === "approved" ? "approve" : "reject";
             const decisionPayloadHash = asString(o["payload_hash"], "payload_hash");
             const reason = asOptionalString(o["reason"], "reason");
-            const store = createDbApprovalStore(db);
-            const result = decision === "approve"
-              ? await approveApprovalRequest(store, {
-                  tenantId, requestId: approvalId, actorId: auth.actorId,
-                  payloadHash: decisionPayloadHash, ...(reason !== undefined ? { reason } : {}),
-                })
-              : await rejectApprovalRequest(store, {
-                  tenantId, requestId: approvalId, actorId: auth.actorId,
-                  payloadHash: decisionPayloadHash, ...(reason !== undefined ? { reason } : {}),
-                });
-            await db.transaction(async (tx) => {
+            // Decision, flow continuation and audit/outbox side effects share one transaction.
+            const result = await db.transaction(async (tx) => {
+              const store = createDbApprovalStore(txAsTransactionalDb(tx));
+              const decided = decision === "approve"
+                ? await approveApprovalRequest(store, {
+                    tenantId, requestId: approvalId, actorId: auth.actorId,
+                    payloadHash: decisionPayloadHash, ...(reason !== undefined ? { reason } : {}),
+                  })
+                : await rejectApprovalRequest(store, {
+                    tenantId, requestId: approvalId, actorId: auth.actorId,
+                    payloadHash: decisionPayloadHash, ...(reason !== undefined ? { reason } : {}),
+                  });
+              await continueApprovalSubject(tx, {
+                tenantId, approvalId, decision, actor: auth, correlationId, requestId,
+                approval: { subjectType: decided.request.subjectType, subjectId: decided.request.subjectId },
+              });
               await recordMutationSideEffects(tx, {
                 tenantId, actor: auth, action: "decided", targetType: "approval", targetId: approvalId,
                 correlationId, requestId,
-                payload: { decision: result.decision.decision, decision_id: result.decision.id, request_status: result.request.status },
+                payload: { decision: decided.decision.decision, decision_id: decided.decision.id, request_status: decided.request.status },
                 subjectType: "approval", subjectId: approvalId,
               });
+              return decided;
             });
             const responseBody = {
               ok: true,
