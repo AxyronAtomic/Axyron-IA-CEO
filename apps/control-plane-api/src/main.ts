@@ -806,6 +806,28 @@ async function transitionTaskBySteps(
   return row;
 }
 
+const GOAL_STATUSES: ReadonlySet<string> = new Set([
+  "draft", "planned", "in_progress", "evaluating", "pending_approval",
+  "blocked", "replanning", "completed", "failed", "cancelled", "rejected",
+]);
+
+// Canonical task status list, used to validate transition targets.
+const TASK_STATUS_ORDER: readonly TaskStatus[] = [
+  "pending", "ready", "pending_approval", "queued", "leased", "running",
+  "succeeded", "failed", "blocked", "dead_letter", "rejected", "cancelled", "verified",
+];
+
+const TASK_STATUSES: ReadonlySet<string> = new Set(TASK_STATUS_ORDER);
+
+function parseTransitionStatus(body: unknown, allowed: ReadonlySet<string>, entity: "goal" | "task"): string {
+  const o = asObject(body);
+  const to = asString(o["to_status"], "to_status");
+  if (!allowed.has(to)) {
+    throw new DomainError("VALIDATION_ERROR", `Unknown ${entity} status: ${to}`, 400);
+  }
+  return to;
+}
+
 async function ensureGoalPlanCompatible(db: DbClient | TxClient, tenantId: string, goalId: string): Promise<GoalRow> {
   const goal = await getGoalById(db, tenantId, goalId);
   if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
@@ -1018,6 +1040,55 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               data: { goal: goalSummary(goal), plans: plans.map(planSummary), tasks: tasks.map(taskSummary) },
               requestId, correlationId,
             }, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/goals/:id/transition
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/goals/:id/transition") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const goalId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/goals/${goalId}/transition`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const toStatus = parseTransitionStatus(body, GOAL_STATUSES, "goal") as GoalStatus;
+
+            const result = await db.transaction(async (tx) => {
+              const goal = await getGoalById(tx, tenantId, goalId);
+              if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+              const fromStatus = goal.status as GoalStatus;
+              let updated: GoalRow = goal;
+              if (fromStatus !== toStatus) {
+                assertGoalTransition(fromStatus, toStatus);
+                const row = await updateGoalStatus(
+                  tx, tenantId, goalId, toStatus,
+                  toStatus === "completed" ? { completedAt: nowIso() } : undefined,
+                );
+                if (!row) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+                updated = row;
+                await recordMutationSideEffects(tx, {
+                  tenantId, actor: auth, action: "transitioned", targetType: "goal", targetId: goal.id,
+                  correlationId, requestId,
+                  payload: { from_status: fromStatus, to_status: toStatus },
+                  subjectType: "goal", subjectId: goal.id,
+                });
+              }
+              return { goal: updated, fromStatus, applied: fromStatus !== toStatus };
+            });
+
+            const responseBody = {
+              ok: true,
+              data: {
+                goal: goalSummary(result.goal),
+                transition: { from_status: result.fromStatus, to_status: toStatus, applied: result.applied },
+              },
+              requestId, correlationId,
+            };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 200, responseBody, "goal", result.goal.id);
+            sendJson(res, 200, responseBody, baseHeaders);
             return;
           }
         }
@@ -1253,6 +1324,53 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
           }
         }
 
+        // --- POST /v1/tasks/:id/transition
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/tasks/:id/transition") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const taskId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/tasks/${taskId}/transition`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const toStatus = parseTransitionStatus(body, TASK_STATUSES, "task") as TaskStatus;
+
+            const result = await db.transaction(async (tx) => {
+              const task = await getTaskById(tx, tenantId, taskId);
+              if (!task) throw new DomainError("NOT_FOUND", "Task not found", 404);
+              const fromStatus = task.status as TaskStatus;
+              let updated: TaskRow = task;
+              if (fromStatus !== toStatus) {
+                // One legal step per call, e.g. pending -> ready -> queued -> leased -> running.
+                assertTaskTransition(fromStatus, toStatus);
+                const row = await updateTaskStatus(tx, tenantId, taskId, toStatus);
+                if (!row) throw new DomainError("NOT_FOUND", "Task not found", 404);
+                updated = row;
+                await recordMutationSideEffects(tx, {
+                  tenantId, actor: auth, action: "transitioned", targetType: "task", targetId: task.id,
+                  correlationId, requestId,
+                  payload: { goal_id: task.goal_id, from_status: fromStatus, to_status: toStatus },
+                  subjectType: "task", subjectId: task.id,
+                });
+              }
+              return { task: updated, fromStatus, applied: fromStatus !== toStatus };
+            });
+
+            const responseBody = {
+              ok: true,
+              data: {
+                task: taskSummary(result.task),
+                transition: { from_status: result.fromStatus, to_status: toStatus, applied: result.applied },
+              },
+              requestId, correlationId,
+            };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 200, responseBody, "task", result.task.id);
+            sendJson(res, 200, responseBody, baseHeaders);
+            return;
+          }
+        }
+
         // --- POST /v1/tasks/:id/evidence
         {
           const m = method === "POST" ? matchPath(pathname, "/v1/tasks/:id/evidence") : null;
@@ -1287,6 +1405,52 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
                 tenantId, actor: auth, action: "attached", targetType: "evidence", targetId: evidence.id,
                 correlationId, requestId,
                 payload: { task_id: taskId, goal_id: task.goal_id, kind: evidence.kind, content_hash: evidence.content_hash },
+                subjectType: "evidence", subjectId: evidence.id,
+              });
+              return evidence;
+            });
+
+            const responseBody = { ok: true, data: { evidence: evidenceSummary(result) }, requestId, correlationId };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 201, responseBody, "evidence", result.id);
+            sendJson(res, 201, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/goals/:id/evidence
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/goals/:id/evidence") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const goalId = m.params["id"]!;
+            const body = await readJsonBody(req);
+            const idem = getIdempotencyContext(req, `POST /v1/goals/${goalId}/evidence`, body);
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
+            const input = parseEvidenceBody(body);
+
+            const result = await db.transaction(async (tx) => {
+              const goal = await getGoalById(tx, tenantId, goalId);
+              if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+              const contentHash = input.contentHash ?? payloadHash({ kind: input.kind, uri_ref: input.uriRef, goal_id: goalId });
+              const evidence = await insertEvidence(tx, {
+                id: newId("evd"),
+                tenantId,
+                subjectType: "goal",
+                subjectId: goalId,
+                kind: input.kind,
+                uriRef: input.uriRef,
+                contentHash,
+                mimeType: input.mimeType ?? null,
+                sizeBytes: input.sizeBytes ?? null,
+                producerType: auth.actorType,
+                producerId: auth.actorId,
+                metadata: { ...(input.metadata ?? {}), goal_status_at_capture: goal.status },
+              });
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "attached", targetType: "evidence", targetId: evidence.id,
+                correlationId, requestId,
+                payload: { goal_id: goalId, kind: evidence.kind, content_hash: evidence.content_hash },
                 subjectType: "evidence", subjectId: evidence.id,
               });
               return evidence;

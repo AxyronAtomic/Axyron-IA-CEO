@@ -9,6 +9,9 @@
  *   because the goal simply is not ready yet; the event already did its job.
  * - `axyron.goal.evaluated.v1` -> records a replan recommendation decision when
  *   the goal landed in `failed` / `blocked`. It never mutates the goal.
+ * - `axyron.approval.expiry_sweep.v1` -> expires overdue pending approvals
+ *   (`expireApprovals`), recording an append-only `reject` decision with reason
+ *   `expired`. The same sweep can run on the poll cycle via `sweepIntervalMs`.
  *
  * Everything is deterministic: no LLM, no external providers. Time and sleep
  * can be injected for tests.
@@ -17,6 +20,7 @@ import { randomUUID } from "node:crypto";
 
 import { DomainError, newId } from "@axyron/domain";
 import { evaluateGoal } from "@axyron/application";
+import { expireApprovalRequest } from "@axyron/security";
 import {
   DEFAULT_WORKER_OPTIONS,
   MissingJobHandlerError,
@@ -28,12 +32,17 @@ import {
   type OutboxStore,
   type WorkerRuntimeOptions,
 } from "@axyron/queue";
-import { createDbOutboxWorkerStore, insertDecision, type AnyDb } from "@axyron/db";
+import { createDbOutboxWorkerStore, insertDecision, listApprovalRequests, type AnyDb } from "@axyron/db";
 
-import { createDbApplicationPorts } from "./application-runtime.ts";
+import { createDbApplicationPorts, createDbApprovalStore } from "./application-runtime.ts";
 
 const TASK_EVALUATED_EVENT = "axyron.task.evaluated.v1";
 const GOAL_EVALUATED_EVENT = "axyron.goal.evaluated.v1";
+const APPROVAL_EXPIRY_SWEEP_EVENT = "axyron.approval.expiry_sweep.v1";
+/** Actor recorded on the `reject` decision written when an approval expires. */
+const APPROVAL_EXPIRY_ACTOR_ID = "system-approval-expiry";
+/** `listApprovalRequests` clamps the limit to [1, 500]; 500 inspects the most per tenant. */
+const DEFAULT_EXPIRY_SWEEP_LIMIT = 500;
 /** Actor recorded for every side effect produced by the OODA loop. */
 export const OODA_ACTOR_ID = "system-ooda-loop";
 
@@ -44,6 +53,8 @@ export interface OutboxWorkerLogEntry {
   detail?: string;
 }
 
+export type OutboxWorkerLogger = (entry: OutboxWorkerLogEntry) => void;
+
 export interface OutboxWorkerOptions {
   db: AnyDb;
   /** Tenant scope for claims and fallback for payloads without `tenant_id`. */
@@ -52,16 +63,24 @@ export interface OutboxWorkerOptions {
   pollIntervalMs?: number;
   batchSize?: number;
   leaseMs?: number;
+  /**
+   * Enables the approval-expiry sweep inside the poll loop: at most one
+   * `expireApprovals` pass per interval, executed on each poll cycle (no extra
+   * timers) before dispatching outbox events. The interval is measured with
+   * `now`, so tests can advance it deterministically. Disabled by default.
+   */
+  sweepIntervalMs?: number;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
-  logger?: (entry: OutboxWorkerLogEntry) => void;
+  logger?: OutboxWorkerLogger;
 }
 
 export interface OutboxHandlerDeps {
   db: AnyDb;
   tenantId?: string;
-  logger?: (entry: OutboxWorkerLogEntry) => void;
+  now?: () => Date;
+  logger?: OutboxWorkerLogger;
 }
 
 export interface StartedOutboxWorker {
@@ -82,6 +101,82 @@ function asRecord(value: unknown): Record<string, unknown> {
 function readString(source: Record<string, unknown>, key: string): string | undefined {
   const value = source[key];
   return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Approval expiry
+// ---------------------------------------------------------------------------
+
+export interface ExpireApprovalsDeps {
+  db: AnyDb;
+  /**
+   * Restrict the sweep to one tenant. When omitted, every tenant that
+   * currently has pending approvals is discovered and swept (the underlying
+   * `listApprovalRequests` repo is tenant-scoped).
+   */
+  tenantId?: string;
+  now?: () => Date;
+  logger?: OutboxWorkerLogger;
+  /** Max pending approvals inspected per tenant (repo clamps to 1..500). */
+  limit?: number;
+}
+
+export interface ExpireApprovalsResult {
+  /** Pending approvals inspected. */
+  checked: number;
+  /** Approvals transitioned to `expired` by this pass. */
+  expired: number;
+}
+
+/**
+ * Expires pending approval requests whose `expiresAt` is at or before `now`.
+ *
+ * Each transition goes through `expireApprovalRequest`, which atomically
+ * appends a `reject` decision with reason `expired` and moves the request to
+ * `expired`. The pass is idempotent: an already expired (or otherwise
+ * decided) request is no longer `pending`, so a second pass counts it as 0.
+ */
+export async function expireApprovals(deps: ExpireApprovalsDeps): Promise<ExpireApprovalsResult> {
+  const clock = deps.now ?? (() => new Date());
+  const at = clock().toISOString();
+  const atMs = new Date(at).getTime();
+  const limit = deps.limit ?? DEFAULT_EXPIRY_SWEEP_LIMIT;
+  const store = createDbApprovalStore(deps.db);
+
+  const tenantIds =
+    deps.tenantId !== undefined
+      ? [deps.tenantId]
+      : (
+          await deps.db.query<{ tenant_id: string }>(
+            `SELECT DISTINCT tenant_id FROM approval_requests WHERE status = 'pending'`,
+          )
+        ).rows.map((row) => row.tenant_id);
+
+  let checked = 0;
+  let expired = 0;
+  for (const tenantId of tenantIds) {
+    const pending = await listApprovalRequests(deps.db, { tenantId, status: "pending", limit });
+    checked += pending.length;
+    for (const request of pending) {
+      if (request.expires_at === null) continue;
+      if (new Date(request.expires_at).getTime() > atMs) continue;
+      const result = await expireApprovalRequest(store, {
+        tenantId,
+        requestId: request.id,
+        at,
+        actorId: APPROVAL_EXPIRY_ACTOR_ID,
+      });
+      if (result === null) continue;
+      expired += 1;
+      deps.logger?.({
+        event_type: APPROVAL_EXPIRY_SWEEP_EVENT,
+        event_id: request.id,
+        outcome: "done",
+        detail: `approval ${request.id} expired at ${at}`,
+      });
+    }
+  }
+  return { checked, expired };
 }
 
 // ---------------------------------------------------------------------------
@@ -205,7 +300,27 @@ export function createOutboxHandlers(deps: OutboxHandlerDeps): JobHandler<unknow
     },
   };
 
-  return [taskEvaluated, goalEvaluated];
+  const approvalExpirySweep: JobHandler<unknown> = {
+    eventType: APPROVAL_EXPIRY_SWEEP_EVENT,
+    async handle(record: OutboxRecord<unknown>): Promise<void> {
+      const payload = asRecord(record.payload);
+      const tenantId = readString(payload, "tenant_id") ?? deps.tenantId;
+      const result = await expireApprovals({
+        db: deps.db,
+        ...(tenantId !== undefined ? { tenantId } : {}),
+        ...(deps.now !== undefined ? { now: deps.now } : {}),
+        ...(deps.logger !== undefined ? { logger: deps.logger } : {}),
+      });
+      log({
+        event_type: record.eventType,
+        event_id: record.eventId,
+        outcome: "done",
+        detail: `approval expiry sweep: expired ${result.expired} of ${result.checked} checked`,
+      });
+    },
+  };
+
+  return [taskEvaluated, goalEvaluated, approvalExpirySweep];
 }
 
 // ---------------------------------------------------------------------------
@@ -220,6 +335,10 @@ export function createOutboxHandlers(deps: OutboxHandlerDeps): JobHandler<unknow
  */
 class OutboxWorkerRuntime extends WorkerRuntime<unknown> {
   private readonly outboxDispatcher: OutboxDispatcher<unknown>;
+  private readonly clock: () => Date;
+  private readonly sweep: (() => Promise<void>) | undefined;
+  private readonly sweepIntervalMs: number | undefined;
+  private lastSweepAtMs: number | null = null;
 
   constructor(input: {
     runtime: WorkerRuntimeOptions<unknown>;
@@ -227,8 +346,13 @@ class OutboxWorkerRuntime extends WorkerRuntime<unknown> {
     leaseMs: number;
     now: () => Date;
     onMissingHandler: (record: OutboxRecord<unknown>) => void;
+    sweep?: () => Promise<void>;
+    sweepIntervalMs?: number;
   }) {
     super(input.runtime);
+    this.clock = input.now;
+    this.sweep = input.sweep;
+    this.sweepIntervalMs = input.sweepIntervalMs;
     this.outboxDispatcher = new OutboxDispatcher<unknown>({
       store: input.runtime.store,
       handlers: input.runtime.handlers,
@@ -241,7 +365,25 @@ class OutboxWorkerRuntime extends WorkerRuntime<unknown> {
   }
 
   override async dispatchOnce(): Promise<DispatchResult> {
+    await this.runSweepIfDue();
     return this.outboxDispatcher.dispatchOnce();
+  }
+
+  /**
+   * Approval-expiry sweep attached to the poll cycle (no extra timers): runs at
+   * most once per `sweepIntervalMs` according to the injected clock. Failures
+   * are logged by the sweep itself and never block outbox dispatch.
+   */
+  private async runSweepIfDue(): Promise<void> {
+    if (!this.sweep || this.sweepIntervalMs === undefined) return;
+    const nowMs = this.clock().getTime();
+    if (this.lastSweepAtMs !== null && nowMs - this.lastSweepAtMs < this.sweepIntervalMs) return;
+    this.lastSweepAtMs = nowMs;
+    try {
+      await this.sweep();
+    } catch {
+      // Never let the sweep break event dispatch.
+    }
   }
 }
 
@@ -270,12 +412,6 @@ export async function startOutboxWorker(options: OutboxWorkerOptions): Promise<S
     options.tenantId !== undefined ? { tenantId: options.tenantId } : {},
   );
 
-  const handlers = createOutboxHandlers({
-    db: options.db,
-    ...(options.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
-    ...(options.logger !== undefined ? { logger: options.logger } : {}),
-  });
-
   const workerId = options.workerId ?? `outbox-worker-${randomUUID()}`;
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_WORKER_OPTIONS.pollIntervalMs;
   const batchSize = options.batchSize ?? DEFAULT_WORKER_OPTIONS.batchSize;
@@ -283,6 +419,43 @@ export async function startOutboxWorker(options: OutboxWorkerOptions): Promise<S
   const now = options.now ?? DEFAULT_WORKER_OPTIONS.now;
   const sleep = options.sleep ?? DEFAULT_WORKER_OPTIONS.sleep;
   const heartbeatIntervalMs = Math.max(1, Math.floor(leaseMs / 3));
+
+  const handlers = createOutboxHandlers({
+    db: options.db,
+    ...(options.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
+    now,
+    ...(options.logger !== undefined ? { logger: options.logger } : {}),
+  });
+
+  const sweepIntervalMs = options.sweepIntervalMs;
+  const sweep =
+    sweepIntervalMs !== undefined && sweepIntervalMs > 0
+      ? async (): Promise<void> => {
+          try {
+            const result = await expireApprovals({
+              db: options.db,
+              ...(options.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
+              now,
+              ...(options.logger !== undefined ? { logger: options.logger } : {}),
+            });
+            if (result.expired > 0) {
+              options.logger?.({
+                event_type: APPROVAL_EXPIRY_SWEEP_EVENT,
+                event_id: "sweep",
+                outcome: "done",
+                detail: `approval expiry sweep: expired ${result.expired} of ${result.checked} checked`,
+              });
+            }
+          } catch (err) {
+            options.logger?.({
+              event_type: APPROVAL_EXPIRY_SWEEP_EVENT,
+              event_id: "sweep",
+              outcome: "failed",
+              detail: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      : undefined;
 
   const runtime = new OutboxWorkerRuntime({
     runtime: {
@@ -300,6 +473,7 @@ export async function startOutboxWorker(options: OutboxWorkerOptions): Promise<S
     leaseMs,
     now,
     onMissingHandler: (record) => reportMissingHandler(record, options.logger),
+    ...(sweep !== undefined ? { sweep, sweepIntervalMs } : {}),
   });
 
   const signal = options.signal;

@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 
 import { startServer, type StartedApiServer } from "../src/main.ts";
 import {
+  expireApprovals,
   startOutboxWorker,
   type OutboxWorkerLogEntry,
   type OutboxWorkerOptions,
@@ -23,7 +24,10 @@ import {
   createTask,
   createTenant,
   enqueueOutboxEvent,
+  getApprovalRequestById,
   getGoalById,
+  insertApprovalRequest,
+  listApprovalDecisionsByRequest,
   listDecisionsByTenant,
   ph,
 } from "@axyron/db";
@@ -333,4 +337,79 @@ test("events without a handler are retried and eventually dead-lettered", async 
 
   assert.equal(worker.logs.filter((entry) => entry.outcome === "failed").length, 3);
   await worker.stop();
+});
+
+// ---------------------------------------------------------------------------
+// Approval expiry sweep
+// ---------------------------------------------------------------------------
+
+let approvalCounter = 0;
+
+/** Inserts a pending approval directly through the real repo. */
+async function seedApproval(
+  server: StartedApiServer,
+  input: { expiresAt: string | null },
+): Promise<string> {
+  const id = `approval_worker_${++approvalCounter}`;
+  await insertApprovalRequest(server.db, {
+    id,
+    tenantId: TENANT,
+    subjectType: "goal",
+    subjectId: `goal_${id}`,
+    actionType: "payment.execute",
+    payloadHash: `sha256:${id}`,
+    payload: { id },
+    riskLevel: "high",
+    requestedBy: "user_local_owner",
+    expiresAt: input.expiresAt,
+  });
+  return id;
+}
+
+test("expireApprovals expires only overdue pending approvals and is idempotent", async (t) => {
+  const server = await boot(t);
+  await createTenant(server.db, { id: TENANT, name: "Outbox worker test tenant" });
+
+  const overdueId = await seedApproval(server, { expiresAt: "2000-01-01T00:00:00.000Z" });
+  const futureId = await seedApproval(server, { expiresAt: "2099-01-01T00:00:00.000Z" });
+
+  const first = await expireApprovals({ db: server.db, tenantId: TENANT, now: () => FIXED_NOW });
+  assert.deepEqual(first, { checked: 2, expired: 1 });
+
+  const overdue = await getApprovalRequestById(server.db, TENANT, overdueId);
+  assert.equal(overdue?.status, "expired");
+  const future = await getApprovalRequestById(server.db, TENANT, futureId);
+  assert.equal(future?.status, "pending");
+
+  const decisions = await listApprovalDecisionsByRequest(server.db, {
+    tenantId: TENANT,
+    approvalRequestId: overdueId,
+  });
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0]?.decision, "reject");
+  assert.equal(decisions[0]?.reason, "expired");
+
+  // Idempotent: the expired request is no longer pending.
+  const second = await expireApprovals({ db: server.db, tenantId: TENANT, now: () => FIXED_NOW });
+  assert.deepEqual(second, { checked: 1, expired: 0 });
+});
+
+test("expiry_sweep outbox event runs expireApprovals through the worker", async (t) => {
+  const server = await boot(t);
+  await createTenant(server.db, { id: TENANT, name: "Outbox worker test tenant" });
+  const worker = await startTestWorker(t, server);
+
+  const overdueId = await seedApproval(server, { expiresAt: "2000-01-01T00:00:00.000Z" });
+  await enqueueEvent(server, {
+    id: "evt_expiry_sweep",
+    eventType: "axyron.approval.expiry_sweep.v1",
+    payload: { tenant_id: TENANT },
+  });
+
+  const result = await worker.dispatchOnce();
+  assert.equal(result.claimed, 1);
+  assert.equal(result.succeeded, 1);
+  assert.equal((await outboxRow(server, "evt_expiry_sweep"))?.status, "published");
+  assert.equal((await getApprovalRequestById(server.db, TENANT, overdueId))?.status, "expired");
+  assert.ok(worker.logs.some((entry) => entry.event_type === "axyron.approval.expiry_sweep.v1" && entry.outcome === "done"));
 });
