@@ -30,14 +30,14 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Task | 4 | 1 | 1 | 6 |
 | Goal evaluation | 0 | 2 | 0 | 2 |
 | Policy y approvals | 2 | 2 | 2 | 6 |
-| Outbox y worker | 1 | 1 | 2 | 4 |
+| Outbox y worker | 1 | 2 | 1 | 4 |
 | Audit | 2 | 0 | 1 | 3 |
 | Auth y tenant guard | 2 | 0 | 1 | 3 |
 | Idempotencia | 1 | 2 | 0 | 3 |
 | Persistencia | 1 | 2 | 0 | 3 |
 | Tests | 1 | 3 | 0 | 4 |
 | Runtime, OODA y autonomía | 0 | 0 | 3 | 3 |
-| **Total** | **18** | **15** | **12** | **45** |
+| **Total** | **18** | **16** | **11** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -96,7 +96,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 |---|---|---|---|---|
 | O-01 | Outbox transaccional: estado de dominio + evento en la misma transacción | `packages/application/src/use-cases/*` (`uow.run`); `main.ts` (`db.transaction` + `recordMutationSideEffects`); `packages/db/src/repos/outbox.ts` | Parcial | La estructura es correcta, pero no hay test que pruebe atomicidad/rollback estado+outbox, que es la verificación exigida en Fase 1.4. |
 | O-02 | Worker/dispatcher: lease, routing, idempotencia, retry/backoff, DLQ, heartbeat y stop | `packages/queue/src/dispatcher.ts`, `worker.ts`; tests de `packages/queue`; test DB del outbox worker | Cumplido | Librería probada con store in-memory y adaptador SQLite. Entrega at-least-once; heartbeat best-effort; sin `SKIP LOCKED` (ADR-010).|
-| O-03 | Worker cableado en la app: proceso, handlers y job periódico `goal.evaluate` | `apps/control-plane-api/src/*` | Pendiente | `WorkerRuntime`/`OutboxDispatcher` no se importan en `apps/`; no hay scheduler ni proceso worker.|
+| O-03 | Worker cableado en la app: proceso, handlers y job periódico `goal.evaluate` | `apps/control-plane-api/src/worker.ts`, `apps/control-plane-api/tests/worker.test.ts` (CI #27 success, commit `62cf84e`) | Parcial | Entrypoint `startOutboxWorker` con `WorkerRuntime`+`OutboxDispatcher` y handlers reales: `axyron.task.evaluated.v1` → `evaluateGoal` (EVIDENCE_REQUIRED ⇒ skipped), `axyron.goal.evaluated.v1` → decisión de recomendación de replan, y eventos sin handler ⇒ retry/DLQ. Falta: proceso/scheduler desplegado que lo arranque, job periódico y supervisión. |
 | O-04 | Operación de dead-letter (reproceso, alerting) | ADR-010 (§Riesgos y limitaciones) | Pendiente | No hay herramienta de reproceso ni alertas.|
 
 ### 3.7 Audit
@@ -164,12 +164,12 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 
 ## 5. Pendiente explícito
 
-- **Worker OODA en ejecución dentro de la app:** no existe (R-01, O-03).
+- **Worker OODA en ejecución dentro de la app:** existe el entrypoint ejecutable y probado (`worker.ts`, O-03 parcial), pero no un proceso/scheduler desplegado que lo ejecute (R-01).
 - **Autonomía real:** no existe (R-02); hoy los flujos son endpoints manuales con estados sembrados en tests.
 - **LLM / ModelGateway:** fuera de C02 (R-03); se integra en C14+.
 - **Expiración de approvals:** lógica en librería, sin job que la ejecute (A-05).
 - **PostgreSQL:** esquema y adaptador presentes, sin verificación de integración (D-02).
-- **E2E de Fase 5 completos:** ausentes como suite cerrada; la suite de aceptación actual es parcial y no trackeada (X-03).
+- **E2E de Fase 5 completos:** ausentes como suite cerrada; la suite de aceptación actual es parcial y ya está trackeada y verificada en CI #25 (X-03).
 - **RBAC y sesión:** roles modelados pero no aplicados (S-03, A-06).
 - **Puertos ADR-006 (`ArtifactStore`, `SecretProvider`, `ModelGateway`, `JobQueue` como adaptador de app):** solo hay referencias parciales; no hay implementaciones cableadas.
 
