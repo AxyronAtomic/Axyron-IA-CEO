@@ -7,7 +7,9 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc -b",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "worker": "node --experimental-sqlite --experimental-strip-types ./src/worker-main.ts",
+    "worker:start": "node ./dist/worker-main.js"
   },
   "dependencies": {
     "@axyron/config": "0.1.0",
