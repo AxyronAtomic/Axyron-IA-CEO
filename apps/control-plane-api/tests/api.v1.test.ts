@@ -2,6 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { startServer } from "../src/main.ts";
+import {
+  getPlanById,
+  getTaskById,
+  jsonParam,
+  ph,
+  updateGoalStatus,
+  updateTaskStatus,
+} from "@axyron/db";
 
 const OWNER_TOKEN = "example-owner-token";
 const TENANT = "tenant_local_owner";
@@ -239,4 +247,171 @@ test("idempotency key replays same response for same mutation", async (t) => {
   const c = await postJson(`${server.url}/v1/goals`, { ...body, title: "Different" }, headers);
   assert.equal(c.res.status, 409);
   assert.equal(c.json.error.code, "IDEMPOTENCY_KEY_CONFLICT");
+});
+
+// ---------------------------------------------------------------------------
+// Application use-case endpoints (Fase 1b wiring)
+// ---------------------------------------------------------------------------
+
+type TestServer = Awaited<ReturnType<typeof boot>>;
+
+async function setupGoalPlanTask(server: TestServer) {
+  const goalRes = await postJson(`${server.url}/v1/goals`, {
+    title: "Application flow goal",
+    objective: "exercise application endpoints",
+    success_criteria: [{ id: "c1", type: "manual_attestation", description: "x", required: true }],
+  });
+  assert.equal(goalRes.res.status, 201);
+  const goalId = goalRes.json.data.goal.id as string;
+
+  const planRes = await postJson(`${server.url}/v1/goals/${goalId}/plans`, {
+    rationale: "initial",
+    tasks: [{ title: "t1", type: "analysis" }],
+  });
+  assert.equal(planRes.res.status, 201);
+
+  return {
+    goalId,
+    planId: planRes.json.data.plan.id as string,
+    taskId: planRes.json.data.tasks[0].id as string,
+  };
+}
+
+test("application evaluate task: evidence required, then running task with attestation succeeds", async (t) => {
+  const server = await boot(t);
+  const { taskId } = await setupGoalPlanTask(server);
+
+  // The public API cannot set task criteria or status yet: seed them directly on the real DB.
+  const row = await getTaskById(server.db, TENANT, taskId);
+  assert.ok(row, "task row must exist");
+  const policyContext = {
+    ...(row.policy_context ?? {}),
+    success_criteria: [{ id: "c1", type: "manual_attestation", description: "evidence", required: true }],
+  };
+  await server.db.query(
+    `UPDATE tasks SET policy_context_json = ${ph(server.db.kind, 1)} WHERE tenant_id = ${ph(server.db.kind, 2)} AND id = ${ph(server.db.kind, 3)}`,
+    [jsonParam(policyContext), TENANT, taskId],
+  );
+
+  const noEvidence = await postJson(`${server.url}/v1/tasks/${taskId}/evaluate/application`, {});
+  assert.equal(noEvidence.res.status, 409);
+  assert.equal(noEvidence.json.error.code, "EVIDENCE_REQUIRED");
+
+  await updateTaskStatus(server.db, TENANT, taskId, "running");
+
+  const evidence = await postJson(`${server.url}/v1/tasks/${taskId}/evidence`, {
+    kind: "manual_attestation",
+    uri_ref: "artifact://local/evidence/app-1",
+    content_hash: "sha256:app1",
+  });
+  assert.equal(evidence.res.status, 201);
+
+  const evaluated = await postJson(`${server.url}/v1/tasks/${taskId}/evaluate/application`, {});
+  assert.equal(evaluated.res.status, 200);
+  assert.equal(evaluated.json.data.task.status, "succeeded");
+  assert.equal(evaluated.json.data.evaluation.status, "satisfied");
+});
+
+test("application replan: rejects planned goal, replans failed goal with new plan version", async (t) => {
+  const server = await boot(t);
+  const { goalId, planId } = await setupGoalPlanTask(server);
+
+  const invalid = await postJson(`${server.url}/v1/goals/${goalId}/replan`, { summary: "too early" });
+  assert.equal(invalid.res.status, 409);
+  assert.equal(invalid.json.error.code, "INVALID_STATE_TRANSITION");
+
+  // Seed a failed goal (the public API has no endpoint to move a goal to failed yet).
+  await updateGoalStatus(server.db, TENANT, goalId, "failed");
+
+  const replanned = await postJson(`${server.url}/v1/goals/${goalId}/replan`, { summary: "new approach" });
+  assert.equal(replanned.res.status, 201);
+  assert.equal(replanned.json.data.goal.status, "planned");
+  assert.equal(replanned.json.data.plan.version, 2);
+  assert.deepEqual(replanned.json.data.superseded_plan_ids, [planId]);
+
+  const oldPlan = await getPlanById(server.db, TENANT, planId);
+  assert.equal(oldPlan?.status, "superseded");
+});
+
+test("approvals: request, payload-hash binding, approve/reject, tenant scope", async (t) => {
+  const server = await boot(t);
+  const goalRes = await postJson(`${server.url}/v1/goals`, {
+    title: "Approval goal",
+    objective: "approvals",
+    success_criteria: [{ id: "c1", type: "manual_attestation", description: "x", required: true }],
+  });
+  assert.equal(goalRes.res.status, 201);
+  const goalId = goalRes.json.data.goal.id as string;
+
+  const req = await postJson(`${server.url}/v1/approvals`, {
+    goal_id: goalId,
+    reason: "pay vendor",
+    action: "payment.execute",
+    risk_level: "high",
+  });
+  assert.equal(req.res.status, 201);
+  assert.equal(req.json.data.approval.status, "pending");
+  const approvalId = req.json.data.approval.id as string;
+  const hash = req.json.data.approval.payload_hash as string;
+  assert.match(hash, /^sha256:/);
+
+  // Wrong payload hash is rejected (binding).
+  const badHash = await postJson(`${server.url}/v1/approvals/${approvalId}/decision`, {
+    decision: "approve",
+    payload_hash: "sha256:deadbeef",
+  });
+  assert.equal(badHash.res.status, 409);
+  assert.equal(badHash.json.error.code, "APPROVAL_PAYLOAD_MISMATCH");
+
+  // Cross-tenant decision is rejected by the tenant guard.
+  const crossTenant = await postJson(
+    `${server.url}/v1/approvals/${approvalId}/decision`,
+    { decision: "approve", payload_hash: hash },
+    authHeaders({ "x-tenant-id": "tenant_other" }),
+  );
+  assert.equal(crossTenant.res.status, 403);
+
+  const approved = await postJson(`${server.url}/v1/approvals/${approvalId}/decision`, {
+    decision: "approve",
+    payload_hash: hash,
+  });
+  assert.equal(approved.res.status, 200);
+  assert.equal(approved.json.data.approval.status, "approved");
+
+  const req2 = await postJson(`${server.url}/v1/approvals`, {
+    goal_id: goalId,
+    reason: "second request",
+    action: "payment.execute",
+    risk_level: "high",
+  });
+  assert.equal(req2.res.status, 201);
+  const rejected = await postJson(`${server.url}/v1/approvals/${req2.json.data.approval.id}/decision`, {
+    decision: "reject",
+    payload_hash: req2.json.data.approval.payload_hash,
+    reason: "denied",
+  });
+  assert.equal(rejected.res.status, 200);
+  assert.equal(rejected.json.data.approval.status, "rejected");
+});
+
+test("application endpoints: missing auth 401 and wrong tenant 403", async (t) => {
+  const server = await boot(t);
+  const body = { reason: "x", action: "payment.execute", risk_level: "high" };
+
+  const noAuth = await postJson(`${server.url}/v1/approvals`, body, { "content-type": "application/json" });
+  assert.equal(noAuth.res.status, 401);
+
+  const wrongTenant = await postJson(
+    `${server.url}/v1/approvals`,
+    body,
+    authHeaders({ "x-tenant-id": "tenant_other" }),
+  );
+  assert.equal(wrongTenant.res.status, 403);
+
+  const replanWrongTenant = await postJson(
+    `${server.url}/v1/goals/goal_missing/replan`,
+    {},
+    authHeaders({ "x-tenant-id": "tenant_other" }),
+  );
+  assert.equal(replanWrongTenant.res.status, 403);
 });
