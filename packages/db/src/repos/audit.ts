@@ -90,7 +90,7 @@ export async function insertAuditEvent(db: DbClient, input: InsertAuditEventInpu
   const occurredAt = input.occurredAt ?? nowIso();
   const sql = `INSERT INTO audit_events (
     id, tenant_id, occurred_at, actor_type, actor_id, action, target_type, target_id,
-    authorization, outcome, correlation_id, causation_id, request_id, evidence_ref, payload_json, prev_hash, event_hash
+    "authorization", outcome, correlation_id, causation_id, request_id, evidence_ref, payload_json, prev_hash, event_hash
   ) VALUES (
     ${ph(db.kind, 1)}, ${ph(db.kind, 2)}, ${ph(db.kind, 3)}, ${ph(db.kind, 4)}, ${ph(db.kind, 5)},
     ${ph(db.kind, 6)}, ${ph(db.kind, 7)}, ${ph(db.kind, 8)}, ${ph(db.kind, 9)}, ${ph(db.kind, 10)},

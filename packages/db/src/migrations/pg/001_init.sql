@@ -208,7 +208,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
   action TEXT NOT NULL,
   target_type TEXT NOT NULL,
   target_id TEXT NOT NULL,
-  authorization TEXT NOT NULL CHECK (authorization IN ('allow','deny','require_approval','not_applicable')),
+  "authorization" TEXT NOT NULL CHECK ("authorization" IN ('allow','deny','require_approval','not_applicable')),
   outcome TEXT NOT NULL CHECK (outcome IN ('success','failure','blocked','pending')),
   correlation_id TEXT NOT NULL,
   causation_id TEXT NULL,
