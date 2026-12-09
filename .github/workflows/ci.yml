@@ -52,4 +52,15 @@ jobs:
         run: npm test
 
       - name: Test PostgreSQL integration
-        run: AXYRON_TEST_PG_URL=postgres://axyron:axyron@127.0.0.1:5432/axyron node --experimental-sqlite --experimental-strip-types --test packages/db/tests/pg.integration.test.ts
+        run: |
+          set +e
+          AXYRON_TEST_PG_URL=postgres://axyron:axyron@127.0.0.1:5432/axyron \
+            node --experimental-sqlite --experimental-strip-types --test packages/db/tests/pg.integration.test.ts \
+            > /tmp/pg-test.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            # Surface the failure in the check-run annotations (logs are not public).
+            tail -c 4000 /tmp/pg-test.log | sed 's/%/%25/g; s/\r//g' | awk '{ print "::error::" $0 }'
+          fi
+          cat /tmp/pg-test.log
+          exit "$code"
