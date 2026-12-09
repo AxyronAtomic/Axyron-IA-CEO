@@ -805,7 +805,7 @@ Reglas por defecto (MVP, configurables por tenant):
 
 - Integración API/DB end-to-end: `WorkerRuntime` y los endpoints de approvals/policy no están cableados en `apps/control-plane-api`; el flujo use-case → repo → outbox → worker no está probado de punta a punta.
 - Tests E2E de Fase 5: goal→plan→task→evidence→evaluate→complete; require_approval→approve/reject; retry→dead_letter→replan; negativos cross-tenant.
-- Criterios de aceptación / Definición de Done de C02: **sin cerrar**.
+- Criterios de aceptación / Definición de Done de C02: **sin cerrar**; estado criterio a criterio en [CAREER-02-ACCEPTANCE.md](./CAREER-02-ACCEPTANCE.md).
 - Estado CI: no declarado; C02 sigue en curso.
 
 **Evidencia local disponible:** tests por paquete en `packages/{domain,queue,security,application,db}/tests/` y `apps/control-plane-api/tests/`; comandos raíz `npm test` y `npm run test:integration` (`package.json`). Los resultados de ejecución no se afirman en este documento.

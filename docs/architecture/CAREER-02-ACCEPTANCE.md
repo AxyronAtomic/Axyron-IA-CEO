@@ -1,0 +1,178 @@
+# Carrera 02 — Criterios de aceptación: AI CEO Core
+
+- **Estado:** Verificación en curso (C02 **no cerrada**; este documento no la cierra)
+- **Fecha:** 2026-12-08
+- **Autor:** Documentación técnica (subagente)
+- **Alcance:** `apps/control-plane-api/`, `packages/{domain,application,queue,security,db,config,contracts}` y tests presentes en el repo
+- **Fuentes:** [CAREER-02-DESIGN.md](./CAREER-02-DESIGN.md), [ADR-009](../adr/ADR-009-mvp-runtime-stack-proposal.md), [ADR-010](../adr/ADR-010-outbox-worker-and-approvals-runtime.md)
+- **No declara:** estado de CI, porcentajes de cobertura ni resultados de ejecución de tests
+
+## 1. Propósito y método
+
+Este documento deriva los criterios de aceptación de C02 del diseño técnico (§5 máquinas de estado, §6 OODA, §7 API, §9 evaluación de evidencias, §10 policy/approval, §13 plan y Definición de Done) y de los ADR-009/ADR-010, y registra el estado real de cada criterio contra el código y los tests presentes en el repositorio.
+
+Estados usados:
+
+- **Cumplido:** implementado y con evidencia verificable en el repo (código y test, o inspección directa del código).
+- **Parcial:** existe implementación o cobertura, pero falta una parte del criterio o su verificación.
+- **Pendiente:** no implementado, no cableado en la aplicación o sin evidencia.
+
+La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirma que los tests pasen ni que el CI esté verde: el resultado de ejecución no se ha verificado aquí. El entorno local Android/proot no es target de validación según el `README.md`; la verificación real corresponde a GitHub Actions (Linux x86_64) cuando se registre.
+
+> Snapshot 2026-12-08. Actualización: `apps/control-plane-api/tests/c02.acceptance.test.ts` ya está trackeado en `main` (commit `121a6cc`) y su ejecución está registrada en CI #25 (success, https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48221221881); verificación local previa 64/64 tests.
+
+## 2. Resumen
+
+| Área | Cumplido | Parcial | Pendiente | Total |
+|---|---:|---:|---:|---:|
+| Goal lifecycle | 2 | 2 | 1 | 5 |
+| Plan | 2 | 0 | 1 | 3 |
+| Task | 4 | 1 | 1 | 6 |
+| Goal evaluation | 0 | 2 | 0 | 2 |
+| Policy y approvals | 2 | 2 | 2 | 6 |
+| Outbox y worker | 1 | 1 | 2 | 4 |
+| Audit | 2 | 0 | 1 | 3 |
+| Auth y tenant guard | 2 | 0 | 1 | 3 |
+| Idempotencia | 1 | 2 | 0 | 3 |
+| Persistencia | 1 | 2 | 0 | 3 |
+| Tests | 1 | 3 | 0 | 4 |
+| Runtime, OODA y autonomía | 0 | 0 | 3 | 3 |
+| **Total** | **18** | **15** | **12** | **45** |
+
+Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
+
+## 3. Criterios de aceptación
+
+### 3.1 Goal lifecycle
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| G-01 | Máquina de estados goal completa e invariantes de transición | `packages/domain/src/state-machines.ts` (`GOAL_TRANSITIONS`); test `packages/domain/tests/domain.test.ts` ("goal state transitions") | Cumplido | Cubre `draft`, `planned`, `in_progress`, `evaluating`, `pending_approval`, `blocked`, `replanning`, `completed`, `failed`, `cancelled`, `rejected`. |
+| G-02 | Ciclo de vida ejecutable por API: `draft→planned→in_progress→evaluating→completed/failed/blocked` y `pending_approval` | `apps/control-plane-api/src/main.ts` (rutas de §7.1 parciales); `apps/control-plane-api/tests/c02.acceptance.test.ts` | Parcial | `draft→planned` y `replanning→planned` sí; `planned→in_progress`, `pending_approval`, `cancel` y `rejected` no tienen endpoint. Los tests siembran estado con `updateGoalStatus` directo sobre DB. |
+| G-03 | Replanning: `failed/blocked/evaluating → replanning → planned` con plan nuevo | `packages/application/src/use-cases/replan-goal.ts`; tests `packages/application/tests/use-cases.test.ts` (replan) y `apps/control-plane-api/tests/api.v1.test.ts` ("application replan") | Cumplido | El límite de replans no se aplica (ver G-05). |
+| G-04 | `goal.completed_at` solo en cierre validado | `packages/db/src/repos/goals.ts` (columna y `updateGoalStatus`); `packages/application/src/use-cases/evaluate-goal.ts` | Parcial | Ningún llamador pasa `completedAt`; `evaluateGoal` marca `completed` sin setear `completed_at`. No hay trigger DB que lo exija. |
+| G-05 | Límites de goal: `max_replans`, `autonomy_level`, presupuesto | `packages/config/src/index.ts` (`defaultMaxReplans`); constraints aceptadas en `main.ts` | Pendiente | `max_replans`, `autonomy_level` y `budget_max` se almacenan pero ningún módulo los lee (búsqueda sin coincidencias en `apps/` y `packages/`). |
+
+### 3.2 Plan
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| P-01 | Plan versionado e inmutable por versión | `packages/db/src/migrations/pg/001_init.sql` (`UNIQUE (tenant_id, goal_id, version)`); `main.ts` (supersede de plan previo) | Cumplido | La versión siguiente se calcula con `getNextPlanVersion`; cada cambio de plan crea fila nueva. |
+| P-02 | Supersede en replan | `replan-goal.ts`; test aplicación (replan supersede) y test API ("application replan"); `c02.acceptance.test.ts` (replan) | Cumplido | Plan `active`/`draft` anterior pasa a `superseded`/`cancelled` y se activa `version+1`. |
+| P-03 | Ciclo de vida de plan `completed`/`failed` ligado al goal | `state-machines.ts` (`PLAN_TRANSITIONS`) | Pendiente | Ningún flujo mueve el plan a `completed`/`failed` al cerrarse o fallar el goal. |
+
+### 3.3 Task
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| T-01 | Máquina de estados task | `state-machines.ts` (`TASK_TRANSITIONS`); test de dominio | Cumplido | Incluye `pending_approval`, `queued`, `leased`, `running`, `succeeded`, `verified`, `dead_letter`. |
+| T-02 | Evidencias por tarea (append-only, tenant-scoped) | `POST /v1/tasks/:id/evidence` (`main.ts`); repo `packages/db/src/repos/evidence.ts`; test API happy path | Cumplido | `content_hash` es opcional: si falta se calcula con `payloadHash({kind, uri_ref, task_id})`. No hay `ArtifactStore`: se guarda solo la referencia. |
+| T-03 | Evaluación sin evidencia ⇒ 409 | `main.ts` (`EVIDENCE_REQUIRED`); `evaluate-task.ts`; tests API (legacy y application); `c02.acceptance.test.ts` | Cumplido | Código de error `EVIDENCE_REQUIRED`, HTTP 409. |
+| T-04 | Transición inválida ⇒ 409 | `main.ts` (`pathForTask`); `evaluate-task.ts`; test API ("invalid task transition") | Cumplido | Código `INVALID_STATE_TRANSITION`, HTTP 409. |
+| T-05 | Ciclo de ejecución de tarea: report/retry/cancel, leases e intentos | `packages/db/src/migrations/*/001_init.sql` (`task_attempts`); `main.ts` | Pendiente | No hay endpoints `/report`, `/retry` ni `/cancel`; ningún código escribe `task_attempts`; no hay dispatch/lease de tareas (solo outbox). |
+| T-06 | Evaluación determinista por criterios de tarea vía API | `evaluate-task.ts`; `POST /v1/tasks/:id/evaluate/application`; test API | Parcial | La API no permite definir `task.success_criteria` ni mover la tarea a `running`: el test lo siembra por SQL directo (`c02.acceptance.test.ts` lo documenta explícitamente). El endpoint legacy evalúa solo evidencia + decisión, no criterios. |
+
+### 3.4 Goal evaluation
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| E-01 | Evaluación agregada del goal por tareas y criterios | `evaluate-goal.ts`; tests de aplicación (completa/falla/evidencia requerida); `POST /v1/goals/:id/evaluate/application` | Parcial | Agrega `task_summary` y criterios y decide `completed/failed/blocked`; pero el goal solo alcanza `in_progress/evaluating` sembrando DB, no setea `completed_at` y no registra decisión de dominio. |
+| E-02 | Registro de decisiones del CEO Core (`decisions`) | `packages/db/src/repos/decisions.ts`; `main.ts` (endpoint legacy de evaluación de tarea inserta decisión) | Parcial | Tabla y repo existen; el endpoint legacy inserta decisiones. Los use cases de evaluación/replan no registran decisión (solo outbox y audit). No hay Decision Service dedicado. |
+
+### 3.5 Policy y approvals
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| A-01 | Policy engine determinista | `packages/security/src/policy.ts`; `packages/security/tests/security.test.ts` (reglas de policy) | Cumplido | Deny sin auth y cross-tenant, `require_approval` para alto impacto y default seguro. Las categorías del mandato están cubiertas por tests. |
+| A-02 | Policy gate en creación/dispatch de tareas y `POST /v1/policies/evaluate` | `main.ts`; `application-runtime.ts` (`DbPolicy`) | Pendiente | La policy solo se consulta en `requestApproval`; no hay endpoint de evaluación ni gate en creación/dispatch de tareas. |
+| A-03 | Approval request/decision con payload-hash binding | `main.ts` (`/v1/approvals`, `/v1/approvals/:id/decision`); `packages/security/src/approvals.ts`; tests API y `c02.acceptance.test.ts` | Parcial | El mismatch de hash ⇒ 409 y approve/reject funcionan. Pero el hash persistido cubre tenant+subject+reason+requested_by (`application-runtime.ts`) y no `action_type` ni expiración, a diferencia de §10.3 del diseño. |
+| A-04 | Tenant scope en approvals | repo `approvals.ts`; test API cross-tenant (403); test DB de approvals | Cumplido | Lecturas y escrituras filtran `tenant_id`; la decisión cross-tenant se rechaza en el guard.|
+| A-05 | Expiración de aprobaciones | `expireApprovalRequest` (`security/approvals.ts`) y su test unit | Parcial | La lógica existe, pero no hay job/worker que la invoque y la API no fija `expires_at` al crear la solicitud. |
+| A-06 | Actor autorizado (owner/admin) para decidir | `main.ts` (endpoint de decisión) | Pendiente | Solo se valida tenant; no se consulta rol ni membership. `ensureTenant` crea membership `owner` pero no se usa para AuthZ. |
+
+### 3.6 Outbox y worker
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| O-01 | Outbox transaccional: estado de dominio + evento en la misma transacción | `packages/application/src/use-cases/*` (`uow.run`); `main.ts` (`db.transaction` + `recordMutationSideEffects`); `packages/db/src/repos/outbox.ts` | Parcial | La estructura es correcta, pero no hay test que pruebe atomicidad/rollback estado+outbox, que es la verificación exigida en Fase 1.4. |
+| O-02 | Worker/dispatcher: lease, routing, idempotencia, retry/backoff, DLQ, heartbeat y stop | `packages/queue/src/dispatcher.ts`, `worker.ts`; tests de `packages/queue`; test DB del outbox worker | Cumplido | Librería probada con store in-memory y adaptador SQLite. Entrega at-least-once; heartbeat best-effort; sin `SKIP LOCKED` (ADR-010).|
+| O-03 | Worker cableado en la app: proceso, handlers y job periódico `goal.evaluate` | `apps/control-plane-api/src/*` | Pendiente | `WorkerRuntime`/`OutboxDispatcher` no se importan en `apps/`; no hay scheduler ni proceso worker.|
+| O-04 | Operación de dead-letter (reproceso, alerting) | ADR-010 (§Riesgos y limitaciones) | Pendiente | No hay herramienta de reproceso ni alertas.|
+
+### 3.7 Audit
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| U-01 | Audit append-only | migraciones `001_init` (triggers PG/SQLite); test DB; test API | Cumplido | `UPDATE`/`DELETE` rechazados por trigger. |
+| U-02 | Tenant scoping de audit | `listAuditEventsByTenant`; `GET /v1/audit`; test API | Cumplido | Guard de tenant en lectura y eventos escritos con tenant. Nota: `authorization` se escribe siempre `allow`; no se auditan denegaciones de policy. |
+| U-03 | Hash chain de audit | columnas `prev_hash`/`event_hash` en `audit_events` | Pendiente | Las columnas existen pero nunca se rellenan. El diseño lo marca opcional para MVP. |
+
+### 3.8 Auth y tenant guard
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| S-01 | Auth local-owner (bearer) | `packages/security/src/index.ts` (`LocalOwnerIdentityProvider`); test de security; test API 401 | Cumplido | Token único inyectado por configuración; sin proveedor externo. |
+| S-02 | Tenant guard: header requerido, mismatch 403, sin fuga cross-tenant | `assertTenantAccess`; tests API de aislamiento y de endpoints application | Cumplido | Header/query mismatch y cross-tenant ⇒ 403 antes del lookup. |
+| S-03 | Login/sesión emitida y RBAC por rol | `main.ts`; `memberships` en el esquema | Pendiente | No hay endpoint de login ni emisión de sesión (el token es estático) y los roles no se consultan para autorizar. |
+
+### 3.9 Idempotencia
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| I-01 | Idempotencia de mutaciones HTTP: replay y 409 con payload distinto | `main.ts` (helpers de idempotencia); test API | Parcial | Aplicada a las rutas de mutación, pero solo hay test para `POST /v1/goals`. El registro idempotente se guarda después del commit de la mutación, por lo que un fallo entre ambos puede duplicar efectos en un reintento. |
+| I-02 | Idempotencia de tareas por `idempotency_key` | `UNIQUE (tenant_id, idempotency_key)` en `tasks`; creación de tasks en `main.ts` | Parcial | La restricción DB existe; no hay test de re-dispatch con la misma clave ni flujo de dispatch que lo ejercite. |
+| I-03 | Idempotencia de eventos en el worker (`event_id`) | `dispatcher.ts`; tests de queue y del store DB | Cumplido | Duplicados ya procesados se marcan `done` sin re-ejecutar el handler. |
+
+### 3.10 Persistencia
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| D-01 | SQLite dev: adaptador + migraciones 001-003 | `packages/db/src/adapters/sqlite.ts`; `migrations/sqlite/*`; tests DB y API | Cumplido | Perfil por defecto `DB_PROFILE=local-sqlite`. |
+| D-02 | Esquema PG portable | `packages/db/src/migrations/pg/001-003`; `adapters/pg.ts` | Parcial | El SQL y el adaptador existen, pero ningún test corre contra PostgreSQL y el workflow de CI no levanta PG. ADR-009 exige PG para declarar "done". |
+| D-03 | Invariantes cross-tenant (FK/validación + tests) | guards en repos y use cases; tests DB y API | Parcial | Hay tenant scoping en queries y tests negativos de lectura; no hay constraint DB que impida FK entre tenants ni matriz de tests de escritura cross-tenant para todas las tablas. |
+
+### 3.11 Tests
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| X-01 | Unit tests por paquete | `packages/{domain,queue,security,application}/tests/*.test.ts` | Cumplido | Cubren máquinas de estado, policy, approvals, use cases y worker/dispatcher. |
+| X-02 | Integración DB/API | `packages/db/tests/db.integration.test.ts`, `outbox_worker_and_approvals.test.ts`, `apps/control-plane-api/tests/api.v1.test.ts` | Parcial | Todo sobre SQLite (archivo o memoria); `db.integration.test.ts` solo prueba SQLite pese al nombre; sin PostgreSQL. |
+| X-03 | E2E Fase 5: goal completo, aprobación→continuación, retry→DLQ→replan, cross-tenant | `apps/control-plane-api/tests/c02.acceptance.test.ts` (CI #25 success, commit `121a6cc`) | Parcial | Suite HTTP de aceptación sobre SQLite verificada en CI: cubre OODA determinista, approval gate y replan; pero siembra estados por DB, no prueba aprobación→continuación automática ni retry→dead_letter→replan y no corre en PG. |
+| X-04 | CI que valide C02 | `.github/workflows/ci.yml` | Parcial | Ejecuta lint/typecheck/build/test en Node 22; sin servicio PostgreSQL y sin E2E dedicado. No se declara su resultado. |
+
+### 3.12 Runtime, OODA y autonomía
+
+| ID | Criterio | Evidencia | Estado | Nota |
+|---|---|---|---|---|
+| R-01 | OODA coordinator (observe/orient/decide/act) en ejecución | `packages/application`, `apps/control-plane-api` | Pendiente | No existe módulo OODA ni job periódico `goal.evaluate`; el "ciclo" actual son endpoints manuales.|
+| R-02 | Autonomía real: dispatch automático, política, presupuesto y approvals en el flujo | — | Pendiente | Requiere worker cableado, policy gate, límites y scheduler (depende de O-03, A-02, G-05).|
+| R-03 | LLM / ModelGateway | `packages/contracts/src/index.ts` (stub) | Pendiente | **Fuera de alcance C02** por diseño (§3 y ADR-009 §12): se define la interfaz y se integra en C14+. No hay `ModelGateway` ni proveedor.|
+
+## 4. Contraste con la Definición de Done (diseño §13)
+
+| Criterio de Done | Estado | Evidencia / criterio relacionado |
+|---|---|---|
+| Todos los tests de fases 1-5 pasan en PostgreSQL local | Pendiente | D-02: no hay tests contra PostgreSQL en el repo. |
+| Flujo trazable goal→plan→task→evidence→evaluation→complete | Parcial | E-01, X-03: cubierto por suite HTTP sobre SQLite con siembra directa de estados. |
+| Flujo `require_approval→approve/reject` con `payload_hash` | Parcial | A-03, A-05: approve/reject sí; no hay continuación automática ni expiración programada. |
+| Replan ante bloqueo/fallo | Cumplido | G-03, P-02. |
+| Ningún endpoint permite acceso cross-tenant | Parcial | S-02, D-03: tests de lectura y approvals; sin matriz completa de escritura. |
+| Audit events append-only para acciones de negocio/seguridad | Cumplido | U-01, U-02. |
+| Sin secretos en repo/logs | Parcial | `npm run lint` hace escaneo básico (`infra/scripts/check-no-secrets.mjs`); no es una auditoría completa. |
+| Documentación de arranque local reproducible | Parcial | `README.md` documenta comandos; el perfil PostgreSQL local no está verificado y el entorno Android/proot no es target. |
+| PROGRESS.md actualizado con evidencia real | No evaluado | Fuera del alcance de este documento; no se modifica `docs/PROGRESS.md`. |
+
+## 5. Pendiente explícito
+
+- **Worker OODA en ejecución dentro de la app:** no existe (R-01, O-03).
+- **Autonomía real:** no existe (R-02); hoy los flujos son endpoints manuales con estados sembrados en tests.
+- **LLM / ModelGateway:** fuera de C02 (R-03); se integra en C14+.
+- **Expiración de approvals:** lógica en librería, sin job que la ejecute (A-05).
+- **PostgreSQL:** esquema y adaptador presentes, sin verificación de integración (D-02).
+- **E2E de Fase 5 completos:** ausentes como suite cerrada; la suite de aceptación actual es parcial y no trackeada (X-03).
+- **RBAC y sesión:** roles modelados pero no aplicados (S-03, A-06).
+- **Puertos ADR-006 (`ArtifactStore`, `SecretProvider`, `ModelGateway`, `JobQueue` como adaptador de app):** solo hay referencias parciales; no hay implementaciones cableadas.
+
+## 6. Conclusión
+
+C02 **no está cerrada**. La capa de dominio, policy, approvals y worker/dispatcher tiene implementación de librería con tests; la integración end-to-end en la aplicación, el OODA en ejecución, la autonomía y la verificación en PostgreSQL siguen pendientes. Ningún criterio de este documento debe interpretarse como "CI verde": el estado se ha derivado de código y tests presentes, no de ejecuciones.
