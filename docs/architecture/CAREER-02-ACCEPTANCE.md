@@ -34,10 +34,10 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Audit | 2 | 0 | 1 | 3 |
 | Auth y tenant guard | 2 | 0 | 1 | 3 |
 | Idempotencia | 1 | 2 | 0 | 3 |
-| Persistencia | 1 | 2 | 0 | 3 |
+| Persistencia | 2 | 1 | 0 | 3 |
 | Tests | 1 | 3 | 0 | 4 |
 | Runtime, OODA y autonomía | 0 | 0 | 3 | 3 |
-| **Total** | **18** | **16** | **11** | **45** |
+| **Total** | **19** | **15** | **11** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -128,7 +128,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
 | D-01 | SQLite dev: adaptador + migraciones 001-003 | `packages/db/src/adapters/sqlite.ts`; `migrations/sqlite/*`; tests DB y API | Cumplido | Perfil por defecto `DB_PROFILE=local-sqlite`. |
-| D-02 | Esquema PG portable | `packages/db/src/migrations/pg/001-003`; `adapters/pg.ts` | Parcial | El SQL y el adaptador existen, pero ningún test corre contra PostgreSQL y el workflow de CI no levanta PG. ADR-009 exige PG para declarar "done". |
+| D-02 | Esquema PG portable | `packages/db/src/migrations/pg/001-003`; `adapters/pg.ts`; `packages/db/tests/pg.integration.test.ts`; step CI "Test PostgreSQL integration" (servicio postgres:16) | Cumplido | Verificado en GitHub Actions (run https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48315729551, commit `e70d4c3`): migraciones 001-003 aplicadas en PG real, repos tenant-scoped, audit append-only y outbox claim/done. Corregido bug real: `authorization` es palabra reservada en PG (columna citada). No cubre la API completa contra PG. |
 | D-03 | Invariantes cross-tenant (FK/validación + tests) | guards en repos y use cases; tests DB y API | Parcial | Hay tenant scoping en queries y tests negativos de lectura; no hay constraint DB que impida FK entre tenants ni matriz de tests de escritura cross-tenant para todas las tablas. |
 
 ### 3.11 Tests
@@ -136,7 +136,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
 | X-01 | Unit tests por paquete | `packages/{domain,queue,security,application}/tests/*.test.ts` | Cumplido | Cubren máquinas de estado, policy, approvals, use cases y worker/dispatcher. |
-| X-02 | Integración DB/API | `packages/db/tests/db.integration.test.ts`, `outbox_worker_and_approvals.test.ts`, `apps/control-plane-api/tests/api.v1.test.ts` | Parcial | Todo sobre SQLite (archivo o memoria); `db.integration.test.ts` solo prueba SQLite pese al nombre; sin PostgreSQL. |
+| X-02 | Integración DB/API | `packages/db/tests/db.integration.test.ts`, `outbox_worker_and_approvals.test.ts`, `pg.integration.test.ts`, `apps/control-plane-api/tests/api.v1.test.ts` | Parcial | Capa DB verificada en SQLite y PostgreSQL (CI); la API y el worker siguen probándose solo sobre SQLite. |
 | X-03 | E2E Fase 5: goal completo, aprobación→continuación, retry→DLQ→replan, cross-tenant | `apps/control-plane-api/tests/c02.acceptance.test.ts` (CI #25 success, commit `121a6cc`) | Parcial | Suite HTTP de aceptación sobre SQLite verificada en CI: cubre OODA determinista, approval gate y replan; pero siembra estados por DB, no prueba aprobación→continuación automática ni retry→dead_letter→replan y no corre en PG. |
 | X-04 | CI que valide C02 | `.github/workflows/ci.yml` | Parcial | Ejecuta lint/typecheck/build/test en Node 22; sin servicio PostgreSQL y sin E2E dedicado. No se declara su resultado. |
 
@@ -168,7 +168,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 - **Autonomía real:** no existe (R-02); hoy los flujos son endpoints manuales con estados sembrados en tests.
 - **LLM / ModelGateway:** fuera de C02 (R-03); se integra en C14+.
 - **Expiración de approvals:** lógica en librería, sin job que la ejecute (A-05).
-- **PostgreSQL:** esquema y adaptador presentes, sin verificación de integración (D-02).
+- **PostgreSQL:** capa DB verificada en CI (D-02 cumplido); falta la API/worker end-to-end contra PG.
 - **E2E de Fase 5 completos:** ausentes como suite cerrada; la suite de aceptación actual es parcial y ya está trackeada y verificada en CI #25 (X-03).
 - **RBAC y sesión:** roles modelados pero no aplicados (S-03, A-06).
 - **Puertos ADR-006 (`ArtifactStore`, `SecretProvider`, `ModelGateway`, `JobQueue` como adaptador de app):** solo hay referencias parciales; no hay implementaciones cableadas.
