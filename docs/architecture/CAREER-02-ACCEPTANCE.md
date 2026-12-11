@@ -25,7 +25,7 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 
 | Área | Cumplido | Parcial | Pendiente | Total |
 |---|---:|---:|---:|---:|
-| Goal lifecycle | 3 | 1 | 1 | 5 |
+| Goal lifecycle | 4 | 1 | 0 | 5 |
 | Plan | 2 | 0 | 1 | 3 |
 | Task | 5 | 0 | 1 | 6 |
 | Goal evaluation | 0 | 2 | 0 | 2 |
@@ -37,7 +37,7 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Persistencia | 2 | 1 | 0 | 3 |
 | Tests | 1 | 3 | 0 | 4 |
 | Runtime, OODA y autonomía | 0 | 0 | 3 | 3 |
-| **Total** | **21** | **13** | **11** | **45** |
+| **Total** | **22** | **13** | **10** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -50,8 +50,8 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | G-01 | Máquina de estados goal completa e invariantes de transición | `packages/domain/src/state-machines.ts` (`GOAL_TRANSITIONS`); test `packages/domain/tests/domain.test.ts` ("goal state transitions") | Cumplido | Cubre `draft`, `planned`, `in_progress`, `evaluating`, `pending_approval`, `blocked`, `replanning`, `completed`, `failed`, `cancelled`, `rejected`. |
 | G-02 | Ciclo de vida ejecutable por API: `draft→planned→in_progress→evaluating→completed/failed/blocked` y `pending_approval` | `apps/control-plane-api/src/main.ts` (`POST /v1/goals/:id/transition`); `apps/control-plane-api/tests/lifecycle.test.ts` | Cumplido | El endpoint genérico de transición valida con la máquina de estados (400 status desconocido, 409 transición inválida, no-op mismo estado) y cubre `planned→in_progress→evaluating`, `pending_approval`, `cancel`, `rejected`, etc. Verificado en CI (commit `c889571`). |
 | G-03 | Replanning: `failed/blocked/evaluating → replanning → planned` con plan nuevo | `packages/application/src/use-cases/replan-goal.ts`; tests `packages/application/tests/use-cases.test.ts` (replan) y `apps/control-plane-api/tests/api.v1.test.ts` ("application replan") | Cumplido | El límite de replans no se aplica (ver G-05). |
-| G-04 | `goal.completed_at` solo en cierre validado | `packages/db/src/repos/goals.ts` (columna y `updateGoalStatus`); `packages/application/src/use-cases/evaluate-goal.ts` | Parcial | Ningún llamador pasa `completedAt`; `evaluateGoal` marca `completed` sin setear `completed_at`. No hay trigger DB que lo exija. |
-| G-05 | Límites de goal: `max_replans`, `autonomy_level`, presupuesto | `packages/config/src/index.ts` (`defaultMaxReplans`); constraints aceptadas en `main.ts` | Pendiente | `max_replans`, `autonomy_level` y `budget_max` se almacenan pero ningún módulo los lee (búsqueda sin coincidencias en `apps/` y `packages/`). |
+| G-04 | `goal.completed_at` solo en cierre validado | `packages/domain/src/entities.ts`; `packages/application/src/use-cases/evaluate-goal.ts`; `apps/control-plane-api/src/application-runtime.ts`; `apps/control-plane-api/tests/c02.acceptance.test.ts` | Cumplido | `evaluateGoal` marca `completed` solo tras validar criterios y tasks, y setea `completed_at` (persistido por el adapter). Verificado en CI (commit `bafb1c7`). |
+| G-05 | Límites de goal: `max_replans`, `autonomy_level`, presupuesto | `apps/control-plane-api/src/main.ts` (replan aplica `max_replans`); `packages/config` | Parcial | `max_replans` se aplica en el endpoint de replan (409 `MAX_REPLANS_EXCEEDED`); `autonomy_level` y presupuesto aún solo se almacenan. |
 
 ### 3.2 Plan
 

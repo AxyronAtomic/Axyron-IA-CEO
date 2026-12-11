@@ -1,6 +1,6 @@
 # Progreso verificable
 
-**Estado:** C01 diseño aceptado. C02 en implementación (Fase 0 + Fase 1a + Fase 1b: módulos, worker con proceso, integración API/DB y PostgreSQL en CI) con **CI verde** en main (commit `20992b4`, run https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48882042021, 2026-12-11). C02 sigue **en curso**: criterios de aceptación en `docs/architecture/CAREER-02-ACCEPTANCE.md`; faltan autonomía real y cierre de criterios parciales/pendientes.  
+**Estado:** C01 diseño aceptado. C02 en implementación (Fase 0 + Fase 1a + Fase 1b: módulos, worker con proceso, integración API/DB y PostgreSQL en CI) con **CI verde** en main (commit `bafb1c7`, run https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48885454501, 2026-12-11). C02 sigue **en curso**: criterios de aceptación en `docs/architecture/CAREER-02-ACCEPTANCE.md`; faltan autonomía real y cierre de criterios parciales/pendientes.  
 **Carrera activa:** Carrera 02 — AI CEO Core.  
 **Funcionalidad de producto implementada y verificada:** 0% (hay módulos/slice técnico verificados en CI, pero no se declara % funcional de producto hasta cerrar criterios de aceptación de C02 end-to-end e integración real).  
 **Despliegue de producción:** no iniciado.
@@ -66,6 +66,7 @@
 El porcentaje global se calcula a partir de criterios funcionales completados y verificados, ponderados por alcance. No sumar documentación, planes, commits cosméticos, mocks ni tareas no verificadas como progreso funcional.
 
 ## Historial
+- 2026-12-11: C02: `completed_at` se fija al completar un goal desde `evaluateGoal` (dominio + adapter DB) y el endpoint de replan aplica el límite `max_replans` de config (409 `MAX_REPLANS_EXCEEDED`). Tests nuevos de ciclo de replan agotado y assert de `completed_at`. Local: build OK y 86 tests (84 pass, 2 skip PG). **CI verde**: https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48885454501 (commit `bafb1c7`, success).
 - 2026-12-11: La API acepta `success_criteria` y `risk_level` al crear tasks (plan inicial y endpoints de tasks), y la suite de aceptación C02 se conduce por API (`/transition` de goal/task, `/goals/:id/evidence`), quedando un único seed directo para el goal `failed` tras `completed` (estado terminal). Local: build OK y 85 tests (83 pass, 2 skip PG). **CI verde**: https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48882042021 (commit `20992b4`, success).
 - 2026-12-06: repositorio inspeccionado; rama `main` confirmada; documentación fundacional creada. No se ha iniciado implementación de producto.
 - 2026-12-06: Carrera 01 (Arquitectura y diseño) — entregables documentales creados (C4, componentes/flujos, catálogo de servicios, contratos, modelo de dominio, threat model, plan de evolución, ADR-001..008). Verificación: revisión de coherencia documental interna; sin pruebas de runtime porque no existe implementación. Progreso funcional de producto: 0%. Estado: pendiente de revisión/aceptación del propietario.
