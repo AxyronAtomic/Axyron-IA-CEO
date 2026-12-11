@@ -27,7 +27,7 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 |---|---:|---:|---:|---:|
 | Goal lifecycle | 3 | 1 | 1 | 5 |
 | Plan | 2 | 0 | 1 | 3 |
-| Task | 4 | 1 | 1 | 6 |
+| Task | 5 | 0 | 1 | 6 |
 | Goal evaluation | 0 | 2 | 0 | 2 |
 | Policy y approvals | 2 | 2 | 2 | 6 |
 | Outbox y worker | 1 | 2 | 1 | 4 |
@@ -37,7 +37,7 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Persistencia | 2 | 1 | 0 | 3 |
 | Tests | 1 | 3 | 0 | 4 |
 | Runtime, OODA y autonomía | 0 | 0 | 3 | 3 |
-| **Total** | **20** | **14** | **11** | **45** |
+| **Total** | **21** | **13** | **11** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -70,7 +70,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | T-03 | Evaluación sin evidencia ⇒ 409 | `main.ts` (`EVIDENCE_REQUIRED`); `evaluate-task.ts`; tests API (legacy y application); `c02.acceptance.test.ts` | Cumplido | Código de error `EVIDENCE_REQUIRED`, HTTP 409. |
 | T-04 | Transición inválida ⇒ 409 | `main.ts` (`pathForTask`); `evaluate-task.ts`; test API ("invalid task transition") | Cumplido | Código `INVALID_STATE_TRANSITION`, HTTP 409. |
 | T-05 | Ciclo de ejecución de tarea: report/retry/cancel, leases e intentos | `packages/db/src/migrations/*/001_init.sql` (`task_attempts`); `main.ts` | Pendiente | No hay endpoints `/report`, `/retry` ni `/cancel`; ningún código escribe `task_attempts`; no hay dispatch/lease de tareas (solo outbox). |
-| T-06 | Evaluación determinista por criterios de tarea vía API | `evaluate-task.ts`; `POST /v1/tasks/:id/evaluate/application`; test API | Parcial | La API no permite definir `task.success_criteria` ni mover la tarea a `running`: el test lo siembra por SQL directo (`c02.acceptance.test.ts` lo documenta explícitamente). El endpoint legacy evalúa solo evidencia + decisión, no criterios. |
+| T-06 | Evaluación determinista por criterios de tarea vía API | `apps/control-plane-api/src/main.ts` (task create con `success_criteria`, `POST /v1/tasks/:id/transition`, `POST /v1/tasks/:id/evaluate/application`); `apps/control-plane-api/tests/c02.acceptance.test.ts` (CI, commit `20992b4`) | Cumplido | Los criterios se declaran al crear la task, el estado se mueve por la máquina (`pending→ready→queued→leased→running`) y la evaluación de aplicación los evalúa de verdad (sin evidencia ⇒ 409 `EVIDENCE_REQUIRED`). |
 
 ### 3.4 Goal evaluation
 
@@ -137,7 +137,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 |---|---|---|---|---|
 | X-01 | Unit tests por paquete | `packages/{domain,queue,security,application}/tests/*.test.ts` | Cumplido | Cubren máquinas de estado, policy, approvals, use cases y worker/dispatcher. |
 | X-02 | Integración DB/API | `packages/db/tests/db.integration.test.ts`, `outbox_worker_and_approvals.test.ts`, `pg.integration.test.ts`, `apps/control-plane-api/tests/api.v1.test.ts`, `api.pg.test.ts` | Parcial | API v1 smoke verificada en SQLite y PostgreSQL (CI, commit `893a678`); el worker OODA sigue probándose solo sobre SQLite. |
-| X-03 | E2E Fase 5: goal completo, aprobación→continuación, retry→DLQ→replan, cross-tenant | `apps/control-plane-api/tests/c02.acceptance.test.ts` (CI #25 success, commit `121a6cc`) | Parcial | Suite HTTP de aceptación sobre SQLite verificada en CI: cubre OODA determinista, approval gate y replan; pero siembra estados por DB, no prueba aprobación→continuación automática ni retry→dead_letter→replan y no corre en PG. |
+| X-03 | E2E Fase 5: goal completo, aprobación→continuación, retry→DLQ→replan, cross-tenant | `apps/control-plane-api/tests/c02.acceptance.test.ts` (API-driven; CI, commit `20992b4`) | Parcial | Suite HTTP de aceptación sobre SQLite verificada en CI: OODA determinista por API (goal/task transitions, evidence, evaluate), approval gate y replan; queda un seed directo para `failed` tras `completed` (estado terminal), no prueba retry→dead_letter→replan y no corre en PG. |
 | X-04 | CI que valide C02 | `.github/workflows/ci.yml` | Parcial | Ejecuta lint/typecheck/build/test en Node 22; sin servicio PostgreSQL y sin E2E dedicado. No se declara su resultado. |
 
 ### 3.12 Runtime, OODA y autonomía
