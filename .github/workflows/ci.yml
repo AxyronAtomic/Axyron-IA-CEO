@@ -64,3 +64,17 @@ jobs:
           fi
           cat /tmp/pg-test.log
           exit "$code"
+
+      - name: Test API on PostgreSQL
+        run: |
+          set +e
+          AXYRON_TEST_PG_URL=postgres://axyron:axyron@127.0.0.1:5432/axyron \
+            node --experimental-sqlite --experimental-strip-types --test apps/control-plane-api/tests/api.pg.test.ts \
+            > /tmp/pg-api-test.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            # Surface the failure in the check-run annotations (logs are not public).
+            python3 -c "import pathlib; log=pathlib.Path('/tmp/pg-api-test.log').read_text(errors='replace')[-3500:]; print('::error::'+log.replace('%','%25').replace('\r','').replace('\n','%0A'))"
+          fi
+          cat /tmp/pg-api-test.log
+          exit "$code"
