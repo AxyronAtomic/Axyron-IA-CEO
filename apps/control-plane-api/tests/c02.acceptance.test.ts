@@ -11,15 +11,12 @@
  *   Replan         -> failed goal gets plan v2       (POST /v1/goals/:id/replan)
  *   Observe again  -> audit trail + outbox events    (GET /v1/audit, outbox_events table)
  *
- * Gaps in the public API that force direct DB seeding (documented, not faked):
- * - There is no endpoint to move a task to `running`: seeded with `updateTaskStatus`.
- * - Task success criteria live in `tasks.policy_context_json` with no public writer:
- *   seeded with SQL (same pattern as api.v1.test.ts).
- * - `POST /v1/tasks/:id/evidence` hard-codes `subject_type = "task"`; goal-scoped evidence
- *   cannot be attached over the API. It is seeded through `insertEvidence` (the same repo
- *   `packages/db/src/repos/evidence.ts` the application adapter reads), so the goal
- *   criterion is still evaluated for real by `evaluateGoal`.
- * - There is no endpoint to move a goal to `in_progress` / `failed`: seeded with `updateGoalStatus`.
+ * The cycle is driven through the public API: task criteria are declared at creation
+ * (`success_criteria`), task/goal states move with `POST /v1/{goals,tasks}/:id/transition`
+ * and goal evidence is attached with `POST /v1/goals/:id/evidence`.
+ *
+ * The only direct DB seed left is a `failed` goal for the replan step: `completed` is
+ * terminal in the state machine, so a failure after completion cannot be produced by API.
  *
  * Every test boots its own server (fresh in-memory DB) and asserts strictly; no branch skips asserts.
  */
@@ -31,13 +28,9 @@ import {
   getApprovalRequestById,
   getGoalById,
   getPlanById,
-  getTaskById,
-  insertEvidence,
-  jsonParam,
   listApprovalDecisionsByRequest,
   ph,
   updateGoalStatus,
-  updateTaskStatus,
 } from "@axyron/db";
 
 const OWNER_TOKEN = "example-owner-token";
@@ -101,42 +94,28 @@ async function getJson(url: string, headers: Record<string, string> = authHeader
   return { res, json };
 }
 
-/** Seeds task success criteria: no public endpoint writes tasks.policy_context_json yet. */
-async function seedTaskCriteria(server: TestServer, taskId: string): Promise<void> {
-  const row = await getTaskById(server.db, TENANT, taskId);
-  assert.ok(row, `task ${taskId} must exist before seeding criteria`);
-  const policyContext = {
-    ...(row.policy_context ?? {}),
-    success_criteria: [
-      { id: TASK_CRITERION_ID, type: "manual_attestation", description: "Task evidence required", required: true },
-    ],
-  };
-  await server.db.query(
-    `UPDATE tasks SET policy_context_json = ${ph(server.db.kind, 1)} WHERE tenant_id = ${ph(server.db.kind, 2)} AND id = ${ph(server.db.kind, 3)}`,
-    [jsonParam(policyContext), TENANT, taskId],
-  );
+/** Walks a resource through the state machine using the public transition endpoint. */
+async function transition(
+  server: TestServer,
+  resource: "goal" | "task",
+  id: string,
+  statuses: string[],
+): Promise<void> {
+  for (const to_status of statuses) {
+    const res = await postJson(`${server.url}/v1/${resource}s/${id}/transition`, { to_status });
+    assert.equal(res.res.status, 200, `${resource} transition to ${to_status}: ${JSON.stringify(res.json)}`);
+    assert.equal(res.json.data.transition.applied, true);
+  }
 }
 
-/**
- * Seeds goal-scoped evidence: `POST /v1/tasks/:id/evidence` only creates task evidence, and
- * there is no goal evidence endpoint. Uses the same repo the application evidence adapter
- * reads from (`db.evidence.listByGoal` -> `listEvidenceBySubject(..., "goal", ...)`).
- */
-async function seedGoalEvidence(server: TestServer, goalId: string): Promise<void> {
-  const row = await insertEvidence(server.db, {
-    id: `evd_goal_attestation_${goalId}`,
-    tenantId: TENANT,
-    subjectType: "goal",
-    subjectId: goalId,
+async function attachGoalEvidence(server: TestServer, goalId: string): Promise<void> {
+  const res = await postJson(`${server.url}/v1/goals/${goalId}/evidence`, {
     kind: "manual_attestation",
-    uriRef: `artifact://c02/goal/${goalId}/attestation`,
-    contentHash: `sha256:goal-attestation-${goalId}`,
-    producerType: "human",
-    producerId: OWNER_USER,
+    uri_ref: `artifact://c02/goal/${goalId}/attestation`,
+    content_hash: `sha256:goal-attestation-${goalId}`,
     metadata: { criterion_id: GOAL_CRITERION_ID, attested: true },
   });
-  assert.equal(row.subject_type, "goal");
-  assert.equal(row.subject_id, goalId);
+  assert.equal(res.res.status, 201);
 }
 
 async function createGoal(
@@ -168,8 +147,20 @@ test("C02 OODA: goal -> plan -> tasks -> evidence -> application evaluations com
   const planRes = await postJson(`${server.url}/v1/goals/${goalId}/plans`, {
     rationale: "Two-step deterministic plan",
     tasks: [
-      { title: "Collect the facts", type: "analysis" },
-      { title: "Verify the outcome", type: "verification" },
+      {
+        title: "Collect the facts",
+        type: "analysis",
+        success_criteria: [
+          { id: TASK_CRITERION_ID, type: "manual_attestation", description: "Task evidence required", required: true },
+        ],
+      },
+      {
+        title: "Verify the outcome",
+        type: "verification",
+        success_criteria: [
+          { id: TASK_CRITERION_ID, type: "manual_attestation", description: "Task evidence required", required: true },
+        ],
+      },
     ],
   });
   assert.equal(planRes.res.status, 201);
@@ -193,14 +184,11 @@ test("C02 OODA: goal -> plan -> tasks -> evidence -> application evaluations com
 
   // --- Decide/Act: evidence-gated evaluation per task, then running -> succeeded.
   for (const taskId of taskIds) {
-    await seedTaskCriteria(server, taskId);
-
     const noEvidence = await postJson(`${server.url}/v1/tasks/${taskId}/evaluate/application`, {});
     assert.equal(noEvidence.res.status, 409);
     assert.equal(noEvidence.json.error.code, "EVIDENCE_REQUIRED");
 
-    const running = await updateTaskStatus(server.db, TENANT, taskId, "running");
-    assert.equal(running?.status, "running");
+    await transition(server, "task", taskId, ["ready", "queued", "leased", "running"]);
 
     const evidence = await postJson(`${server.url}/v1/tasks/${taskId}/evidence`, {
       kind: "manual_attestation",
@@ -222,10 +210,9 @@ test("C02 OODA: goal -> plan -> tasks -> evidence -> application evaluations com
     assert.equal(criteria[0].satisfied, true);
   }
 
-  // --- Evaluate goal: needs goal-scoped evidence (seeded, see helper) and in_progress.
-  await seedGoalEvidence(server, goalId);
-  const inProgress = await updateGoalStatus(server.db, TENANT, goalId, "in_progress");
-  assert.equal(inProgress?.status, "in_progress");
+  // --- Evaluate goal: goal-scoped evidence and in_progress, both via the public API.
+  await attachGoalEvidence(server, goalId);
+  await transition(server, "goal", goalId, ["in_progress"]);
 
   const goalEvaluated = await postJson(`${server.url}/v1/goals/${goalId}/evaluate/application`, {});
   assert.equal(goalEvaluated.res.status, 200);
@@ -312,9 +299,8 @@ test("C02 replan: failed goal gets plan v2 active and the previous plan supersed
   assert.equal(planRes.json.data.plan.version, 1);
   assert.equal(planRes.json.data.plan.status, "active");
 
-  // No public endpoint moves a goal to failed yet.
-  const failed = await updateGoalStatus(server.db, TENANT, goalId, "failed");
-  assert.equal(failed?.status, "failed");
+  // Drive the goal to `failed` through the state machine (evaluating -> failed).
+  await transition(server, "goal", goalId, ["in_progress", "evaluating", "failed"]);
 
   const replanned = await postJson(`${server.url}/v1/goals/${goalId}/replan`, {
     summary: "New approach after the failure",
@@ -342,15 +328,24 @@ test("C02 observability: audit trail and outbox events cover the whole OODA cycl
     title: "C02 audit trail",
     objective: "Emit audit + outbox for every OODA stage",
     create_initial_plan: true,
-    plan: { rationale: "Bootstrap plan", tasks: [{ title: "Audit task", type: "analysis" }] },
+    plan: {
+      rationale: "Bootstrap plan",
+      tasks: [
+        {
+          title: "Audit task",
+          type: "analysis",
+          success_criteria: [
+            { id: TASK_CRITERION_ID, type: "manual_attestation", description: "Task evidence required", required: true },
+          ],
+        },
+      ],
+    },
   });
   assert.equal(goalJson.data.goal.status, "planned");
   const taskId = goalJson.data.tasks[0].id as string;
 
   // --- task: criteria gate, running, evidence, application evaluation
-  await seedTaskCriteria(server, taskId);
-  const running = await updateTaskStatus(server.db, TENANT, taskId, "running");
-  assert.equal(running?.status, "running");
+  await transition(server, "task", taskId, ["ready", "queued", "leased", "running"]);
   const evidence = await postJson(`${server.url}/v1/tasks/${taskId}/evidence`, {
     kind: "manual_attestation",
     uri_ref: `artifact://c02/audit/task/${taskId}`,
@@ -362,9 +357,8 @@ test("C02 observability: audit trail and outbox events cover the whole OODA cycl
   assert.equal(taskEval.json.data.task.status, "succeeded");
 
   // --- goal: goal evidence + in_progress, then application evaluation
-  await seedGoalEvidence(server, goalId);
-  const inProgress = await updateGoalStatus(server.db, TENANT, goalId, "in_progress");
-  assert.equal(inProgress?.status, "in_progress");
+  await attachGoalEvidence(server, goalId);
+  await transition(server, "goal", goalId, ["in_progress"]);
   const goalEval = await postJson(`${server.url}/v1/goals/${goalId}/evaluate/application`, {});
   assert.equal(goalEval.res.status, 200);
   assert.equal(goalEval.json.data.goal.status, "completed");
@@ -386,7 +380,7 @@ test("C02 observability: audit trail and outbox events cover the whole OODA cycl
   assert.equal(approved.res.status, 200);
   assert.equal(approved.json.data.approval.status, "approved");
 
-  // --- replan after a seeded failure
+  // --- replan: `completed` is terminal in the state machine, so the failure is seeded directly.
   const failed = await updateGoalStatus(server.db, TENANT, goalId, "failed");
   assert.equal(failed?.status, "failed");
   const replanned = await postJson(`${server.url}/v1/goals/${goalId}/replan`, { summary: "After failure" });

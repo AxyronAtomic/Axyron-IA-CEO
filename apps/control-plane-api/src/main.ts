@@ -607,7 +607,7 @@ function parseGoalCreateBody(body: unknown): {
   constraints: JsonObject;
   projectId?: string;
   createInitialPlan: boolean;
-  plan?: { rationale?: string; tasks?: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number }> };
+  plan?: { rationale?: string; tasks?: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number; successCriteria?: ReturnType<typeof validateSuccessCriteria>; riskLevel?: "low" | "medium" | "high" }> };
 } {
   const o = asObject(body);
   const title = asString(o["title"], "title");
@@ -624,7 +624,7 @@ function parseGoalCreateBody(body: unknown): {
     const p = asObject(o["plan"], "plan");
     const rationale = asOptionalString(p["rationale"], "plan.rationale");
     const tasksRaw = p["tasks"];
-    let tasks: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number }> | undefined;
+    let tasks: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number; successCriteria?: ReturnType<typeof validateSuccessCriteria>; riskLevel?: "low" | "medium" | "high" }> | undefined;
     if (tasksRaw !== undefined) {
       if (!Array.isArray(tasksRaw)) throw new DomainError("VALIDATION_ERROR", "plan.tasks must be an array", 400);
       tasks = tasksRaw.map((t, i) => {
@@ -634,6 +634,12 @@ function parseGoalCreateBody(body: unknown): {
         const priority = asOptionalString(to["priority"], `plan.tasks[${i}].priority`);
         const idempotencyKey = asOptionalString(to["idempotency_key"], `plan.tasks[${i}].idempotency_key`);
         const maxAttempts = typeof to["max_attempts"] === "number" && Number.isInteger(to["max_attempts"]) && to["max_attempts"] > 0 ? (to["max_attempts"] as number) : undefined;
+        const successCriteria = to["success_criteria"] !== undefined ? validateSuccessCriteria(to["success_criteria"]) : undefined;
+        const riskRaw = asOptionalString(to["risk_level"], `plan.tasks[${i}].risk_level`);
+        if (riskRaw !== undefined && !["low", "medium", "high"].includes(riskRaw)) {
+          throw new DomainError("VALIDATION_ERROR", `plan.tasks[${i}].risk_level invalid`, 400);
+        }
+        const riskLevel = riskRaw as "low" | "medium" | "high" | undefined;
         return {
           title: asString(to["title"], `plan.tasks[${i}].title`),
           ...(desc !== undefined ? { description: desc } : {}),
@@ -641,6 +647,8 @@ function parseGoalCreateBody(body: unknown): {
           ...(priority !== undefined ? { priority } : {}),
           ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
           ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+          ...(successCriteria !== undefined ? { successCriteria } : {}),
+          ...(riskLevel !== undefined ? { riskLevel } : {}),
         };
       });
     }
@@ -675,13 +683,23 @@ function normalizePriority(value: string | undefined): "low" | "normal" | "high"
   return v as "low" | "normal" | "high" | "critical";
 }
 
-function parsePlanCreateBody(body: unknown): { rationale: string; riskLevel: "low" | "medium" | "high"; assumptions?: string[]; tasks?: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number }> } {
+function taskPolicyContext(input: {
+  successCriteria?: ReturnType<typeof validateSuccessCriteria> | undefined;
+  riskLevel?: "low" | "medium" | "high" | undefined;
+}): JsonObject {
+  return {
+    ...(input.successCriteria !== undefined ? { success_criteria: input.successCriteria } : {}),
+    ...(input.riskLevel !== undefined ? { risk_level: input.riskLevel } : {}),
+  };
+}
+
+function parsePlanCreateBody(body: unknown): { rationale: string; riskLevel: "low" | "medium" | "high"; assumptions?: string[]; tasks?: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number; successCriteria?: ReturnType<typeof validateSuccessCriteria>; riskLevel?: "low" | "medium" | "high" }> } {
   const o = asObject(body);
   const rationale = asString(o["rationale"], "rationale");
   const risk = asOptionalString(o["risk_level"], "risk_level") ?? "low";
   if (!["low", "medium", "high"].includes(risk)) throw new DomainError("VALIDATION_ERROR", "risk_level invalid", 400);
   const assumptions = Array.isArray(o["assumptions"]) ? o["assumptions"].map((a, i) => asString(a, `assumptions[${i}]`)) : undefined;
-  let tasks: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number }> | undefined;
+  let tasks: Array<{ title: string; description?: string; type?: string; priority?: string; idempotencyKey?: string; maxAttempts?: number; successCriteria?: ReturnType<typeof validateSuccessCriteria>; riskLevel?: "low" | "medium" | "high" }> | undefined;
   if (o["tasks"] !== undefined) {
     if (!Array.isArray(o["tasks"])) throw new DomainError("VALIDATION_ERROR", "tasks must be an array", 400);
     tasks = o["tasks"].map((t, i) => {
@@ -691,6 +709,12 @@ function parsePlanCreateBody(body: unknown): { rationale: string; riskLevel: "lo
       const priority = asOptionalString(to["priority"], `tasks[${i}].priority`);
       const idempotencyKey = asOptionalString(to["idempotency_key"], `tasks[${i}].idempotency_key`);
       const maxAttempts = typeof to["max_attempts"] === "number" && Number.isInteger(to["max_attempts"]) && to["max_attempts"] > 0 ? (to["max_attempts"] as number) : undefined;
+      const successCriteria = to["success_criteria"] !== undefined ? validateSuccessCriteria(to["success_criteria"]) : undefined;
+      const riskRaw = asOptionalString(to["risk_level"], `tasks[${i}].risk_level`);
+      if (riskRaw !== undefined && !["low", "medium", "high"].includes(riskRaw)) {
+        throw new DomainError("VALIDATION_ERROR", `tasks[${i}].risk_level invalid`, 400);
+      }
+      const riskLevel = riskRaw as "low" | "medium" | "high" | undefined;
       return {
         title: asString(to["title"], `tasks[${i}].title`),
         ...(desc !== undefined ? { description: desc } : {}),
@@ -698,6 +722,8 @@ function parsePlanCreateBody(body: unknown): { rationale: string; riskLevel: "lo
         ...(priority !== undefined ? { priority } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
         ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+        ...(successCriteria !== undefined ? { successCriteria } : {}),
+        ...(riskLevel !== undefined ? { riskLevel } : {}),
       };
     });
   }
@@ -709,11 +735,17 @@ function parsePlanCreateBody(body: unknown): { rationale: string; riskLevel: "lo
   };
 }
 
-function parseTaskCreateBody(body: unknown): { title: string; description?: string; type: "analysis" | "orchestration" | "tool_execution" | "approval" | "human_input" | "verification"; priority: "low" | "normal" | "high" | "critical"; idempotencyKey?: string; maxAttempts?: number } {
+function parseTaskCreateBody(body: unknown): { title: string; description?: string; type: "analysis" | "orchestration" | "tool_execution" | "approval" | "human_input" | "verification"; priority: "low" | "normal" | "high" | "critical"; idempotencyKey?: string; maxAttempts?: number; successCriteria?: ReturnType<typeof validateSuccessCriteria>; riskLevel?: "low" | "medium" | "high" } {
   const o = asObject(body);
   const description = asOptionalString(o["description"], "description");
   const idempotencyKey = asOptionalString(o["idempotency_key"], "idempotency_key");
   const maxAttempts = typeof o["max_attempts"] === "number" && Number.isInteger(o["max_attempts"]) && o["max_attempts"] > 0 ? (o["max_attempts"] as number) : undefined;
+  const successCriteria = o["success_criteria"] !== undefined ? validateSuccessCriteria(o["success_criteria"]) : undefined;
+  const riskRaw = asOptionalString(o["risk_level"], "risk_level");
+  if (riskRaw !== undefined && !["low", "medium", "high"].includes(riskRaw)) {
+    throw new DomainError("VALIDATION_ERROR", "risk_level invalid", 400);
+  }
+  const riskLevel = riskRaw as "low" | "medium" | "high" | undefined;
   return {
     title: asString(o["title"], "title"),
     ...(description !== undefined ? { description } : {}),
@@ -721,6 +753,8 @@ function parseTaskCreateBody(body: unknown): { title: string; description?: stri
     priority: normalizePriority(asOptionalString(o["priority"], "priority")),
     ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
     ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+    ...(successCriteria !== undefined ? { successCriteria } : {}),
+    ...(riskLevel !== undefined ? { riskLevel } : {}),
   };
 }
 
@@ -980,7 +1014,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
                   requiredCapabilities: [],
                   input: {},
                   expectedOutput: {},
-                  policyContext: {},
+                  policyContext: taskPolicyContext({ successCriteria: t.successCriteria, riskLevel: t.riskLevel }),
                   idempotencyKey: t.idempotencyKey ?? `task:${goalId}:${planId}:${t.title}:${tasks.length}`,
                   maxAttempts: t.maxAttempts ?? config.defaultTaskMaxAttempts,
                   dependsOn: [],
@@ -1185,7 +1219,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
                   requiredCapabilities: [],
                   input: {},
                   expectedOutput: {},
-                  policyContext: {},
+                  policyContext: taskPolicyContext({ successCriteria: t.successCriteria, riskLevel: t.riskLevel }),
                   idempotencyKey: t.idempotencyKey ?? `task:${goal.id}:${planId}:${t.title}:${tasks.length}`,
                   maxAttempts: t.maxAttempts ?? config.defaultTaskMaxAttempts,
                   dependsOn: [],
@@ -1247,7 +1281,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
                 requiredCapabilities: [],
                 input: {},
                 expectedOutput: {},
-                policyContext: {},
+                policyContext: taskPolicyContext({ successCriteria: input.successCriteria, riskLevel: input.riskLevel }),
                 idempotencyKey: input.idempotencyKey ?? `task:${plan.goal_id}:${plan.id}:${newId("k")}`,
                 maxAttempts: input.maxAttempts ?? config.defaultTaskMaxAttempts,
                 dependsOn: [],
@@ -1304,7 +1338,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
                 requiredCapabilities: [],
                 input: {},
                 expectedOutput: {},
-                policyContext: {},
+                policyContext: taskPolicyContext({ successCriteria: input.successCriteria, riskLevel: input.riskLevel }),
                 idempotencyKey: input.idempotencyKey ?? `task:${goalId}:${planId}:${newId("k")}`,
                 maxAttempts: input.maxAttempts ?? config.defaultTaskMaxAttempts,
                 dependsOn: [],
