@@ -71,6 +71,13 @@ import {
   type IdentityProvider,
 } from "@axyron/security";
 import { createDbApplicationPorts, createDbApprovalStore } from "./application-runtime.ts";
+import { startOutboxWorker, type StartedOutboxWorker } from "./worker.ts";
+
+export interface InProcessWorkerOptions {
+  pollIntervalMs?: number;
+  sweepIntervalMs?: number;
+  workerId?: string;
+}
 
 export interface ApiServerOptions {
   config?: AppConfig;
@@ -78,6 +85,8 @@ export interface ApiServerOptions {
   host?: string;
   db?: AnyDb;
   identityProvider?: IdentityProvider;
+  /** Starts the outbox OODA worker inside the API process when provided. */
+  worker?: InProcessWorkerOptions;
 }
 
 export interface StartedApiServer {
@@ -85,6 +94,8 @@ export interface StartedApiServer {
   port: number;
   url: string;
   db: AnyDb;
+  /** In-process OODA worker handle when `worker` was requested. */
+  worker: StartedOutboxWorker | null;
   close: () => Promise<void>;
 }
 
@@ -1951,6 +1962,16 @@ export async function startServer(options: ApiServerOptions = {}): Promise<Start
   const actualPort = typeof address === "object" && address ? address.port : port;
   const url = `http://${host}:${actualPort}`;
 
+  let workerHandle: StartedOutboxWorker | null = null;
+  if (options.worker) {
+    workerHandle = await startOutboxWorker({
+      db,
+      ...(options.worker.workerId !== undefined ? { workerId: options.worker.workerId } : {}),
+      ...(options.worker.pollIntervalMs !== undefined ? { pollIntervalMs: options.worker.pollIntervalMs } : {}),
+      ...(options.worker.sweepIntervalMs !== undefined ? { sweepIntervalMs: options.worker.sweepIntervalMs } : {}),
+    });
+  }
+
   return {
     server,
     port: actualPort,
@@ -1958,7 +1979,12 @@ export async function startServer(options: ApiServerOptions = {}): Promise<Start
     get db() {
       return (getDb() ?? db) as AnyDb;
     },
+    worker: workerHandle,
     close: async () => {
+      if (workerHandle) {
+        await workerHandle.stop();
+        workerHandle = null;
+      }
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
@@ -1980,7 +2006,25 @@ async function main(): Promise<void> {
   // Eager open db so migrations run on boot.
   const db = await openDb(config);
   await migrateDb(db);
-  const started = await startServer({ config, db, port: config.port, host: "0.0.0.0" });
+  const workerEnabled = process.env["AXYRON_WORKER_IN_PROCESS"] === "1";
+  const readPositiveInt = (raw: string | undefined, fallback: number): number => {
+    const n = raw === undefined ? fallback : Number(raw);
+    return Number.isInteger(n) && n > 0 ? n : fallback;
+  };
+  const started = await startServer({
+    config,
+    db,
+    port: config.port,
+    host: "0.0.0.0",
+    ...(workerEnabled
+      ? {
+          worker: {
+            pollIntervalMs: readPositiveInt(process.env["AXYRON_WORKER_POLL_INTERVAL_MS"], 1000),
+            sweepIntervalMs: readPositiveInt(process.env["AXYRON_WORKER_SWEEP_INTERVAL_MS"], 60_000),
+          },
+        }
+      : {}),
+  });
   const logger = createLogger({ level: config.logLevel, service: "control-plane-api" });
   logger.info("server_started", { url: started.url, dbProfile: config.dbProfile, env: config.appEnv });
 
