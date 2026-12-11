@@ -413,3 +413,42 @@ test("expiry_sweep outbox event runs expireApprovals through the worker", async 
   assert.equal((await getApprovalRequestById(server.db, TENANT, overdueId))?.status, "expired");
   assert.ok(worker.logs.some((entry) => entry.event_type === "axyron.approval.expiry_sweep.v1" && entry.outcome === "done"));
 });
+
+
+test("dead-lettered event does not block replanning the failed goal", async (t) => {
+  const server = await boot(t);
+  const seeded = await seedGoalWithTask(server, { goalStatus: "failed", taskStatus: "failed" });
+  const worker = await startTestWorker(t, server);
+
+  await enqueueEvent(server, {
+    id: "evt_dlq_then_replan",
+    eventType: "axyron.unknown.event.v1",
+    payload: { tenant_id: TENANT },
+  });
+
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const r = await worker.dispatchOnce();
+    assert.equal(r.claimed, 1);
+    worker.advance(60_000);
+  }
+  const row = await outboxRow(server, "evt_dlq_then_replan");
+  assert.equal(row?.status, "dead_letter");
+  assert.equal(row?.attempts, 3);
+
+  // Recovery path: a dead-lettered event must not block replanning the goal.
+  const replan = await fetch(`${server.url}/v1/goals/${seeded.goalId}/replan`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${OWNER_TOKEN}`,
+      "x-tenant-id": TENANT,
+    },
+    body: JSON.stringify({ summary: "recover after dead letter" }),
+  });
+  assert.equal(replan.status, 201);
+  const body = (await replan.json()) as any;
+  assert.equal(body.data.goal.status, "planned");
+  assert.equal(body.data.plan.version, 2);
+
+  await worker.stop();
+});
