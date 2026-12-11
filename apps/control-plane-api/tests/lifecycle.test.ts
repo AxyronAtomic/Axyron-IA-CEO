@@ -188,3 +188,34 @@ test("idempotency: same Idempotency-Key replays transition response without doub
   assert.equal(conflict.res.status, 409);
   assert.equal(conflict.json.error.code, "IDEMPOTENCY_KEY_CONFLICT");
 });
+
+test("replan enforces max_replans from config", async (t) => {
+  const server = await boot(t);
+  const goalId = await createGoal(server);
+  const planRes = await postJson(`${server.url}/v1/goals/${goalId}/plans`, {
+    rationale: "initial plan",
+    tasks: [{ title: "t1" }],
+  });
+  assert.equal(planRes.res.status, 201);
+
+  const driveFailed = async () => {
+    for (const to_status of ["in_progress", "evaluating", "failed"]) {
+      const r = await postJson(`${server.url}/v1/goals/${goalId}/transition`, { to_status });
+      assert.equal(r.res.status, 200, `transition to ${to_status}: ${JSON.stringify(r.json)}`);
+    }
+  };
+
+  // defaultMaxReplans = 3 in the test config: three replans are allowed.
+  for (let n = 1; n <= 3; n += 1) {
+    await driveFailed();
+    const ok = await postJson(`${server.url}/v1/goals/${goalId}/replan`, { summary: `replan ${n}` });
+    assert.equal(ok.res.status, 201);
+    assert.equal(ok.json.data.plan.version, n + 1);
+  }
+
+  await driveFailed();
+  const blocked = await postJson(`${server.url}/v1/goals/${goalId}/replan`, { summary: "one too many" });
+  assert.equal(blocked.res.status, 409);
+  assert.equal(blocked.json.error.code, "MAX_REPLANS_EXCEEDED");
+  assert.equal(blocked.json.error.details.max_replans, 3);
+});

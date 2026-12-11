@@ -138,6 +138,7 @@ export async function evaluateGoal(deps: EvaluateGoalDeps, input: {
       status: nextStatus,
       updated_at: now,
       version: current.version + 1,
+      ...(nextStatus === "completed" ? { completed_at: now } : {}),
     };
 
     const event = buildOutboxEventForType({

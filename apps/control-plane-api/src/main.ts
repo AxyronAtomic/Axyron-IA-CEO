@@ -1690,6 +1690,18 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
             const o = asObject(body);
             const summary = asOptionalString(o["summary"], "summary") ?? asOptionalString(o["rationale"], "rationale");
+            const existingGoal = await getGoalById(db, tenantId, goalId);
+            if (!existingGoal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+            const existingPlans = await listPlansByGoal(db, tenantId, goalId);
+            const replansUsed = existingPlans.filter((plan) => plan.trigger === "replan").length;
+            if (replansUsed >= config.defaultMaxReplans) {
+              throw new DomainError(
+                "MAX_REPLANS_EXCEEDED",
+                `Goal reached max_replans (${config.defaultMaxReplans})`,
+                409,
+                { goal_id: goalId, max_replans: config.defaultMaxReplans, replans_used: replansUsed },
+              );
+            }
             const ports = createDbApplicationPorts(db, { tenantId, actorId: auth.actorId, actorType: auth.actorType });
             const result = await replanGoal(
               { goals: ports.goals, plans: ports.plans, outbox: ports.outbox, clock: ports.clock, ids: ports.ids, uow: ports.uow },

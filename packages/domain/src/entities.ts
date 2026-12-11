@@ -28,6 +28,8 @@ export interface Goal {
   created_at: string;
   updated_at: string;
   version: number;
+  /** Set only when the goal reached `completed` through a validated evaluation. */
+  completed_at?: string;
 }
 
 export interface Plan {

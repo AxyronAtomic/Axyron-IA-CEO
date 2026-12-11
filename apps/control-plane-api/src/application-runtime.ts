@@ -161,6 +161,7 @@ function goalFromRow(row: GoalRow): Goal {
     created_at: row.created_at,
     updated_at: row.updated_at,
     version: meta.version,
+    ...(row.completed_at !== null ? { completed_at: row.completed_at } : {}),
   };
 }
 
@@ -187,8 +188,8 @@ class DbGoalRepository implements GoalRepositoryPort {
       await db.query(
         `UPDATE goals SET title = ${ph(db.kind, 1)}, objective = ${ph(db.kind, 2)}, status = ${ph(db.kind, 3)},
          priority = ${ph(db.kind, 4)}, success_criteria_json = ${ph(db.kind, 5)}, constraints_json = ${ph(db.kind, 6)},
-         updated_at = ${ph(db.kind, 7)}
-         WHERE tenant_id = ${ph(db.kind, 8)} AND id = ${ph(db.kind, 9)}`,
+         updated_at = ${ph(db.kind, 7)}, completed_at = ${ph(db.kind, 8)}
+         WHERE tenant_id = ${ph(db.kind, 9)} AND id = ${ph(db.kind, 10)}`,
         [
           goal.title,
           goal.description ?? existing.objective,
@@ -197,6 +198,7 @@ class DbGoalRepository implements GoalRepositoryPort {
           jsonParam(goal.success_criteria),
           jsonParam(constraints),
           goal.updated_at,
+          goal.completed_at ?? existing.completed_at,
           goal.tenant_id,
           goal.goal_id,
         ],
