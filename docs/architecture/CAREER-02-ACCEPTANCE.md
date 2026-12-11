@@ -128,7 +128,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
 | D-01 | SQLite dev: adaptador + migraciones 001-003 | `packages/db/src/adapters/sqlite.ts`; `migrations/sqlite/*`; tests DB y API | Cumplido | Perfil por defecto `DB_PROFILE=local-sqlite`. |
-| D-02 | Esquema PG portable | `packages/db/src/migrations/pg/001-003`; `adapters/pg.ts`; `packages/db/tests/pg.integration.test.ts`; step CI "Test PostgreSQL integration" (servicio postgres:16) | Cumplido | Verificado en GitHub Actions (run https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48315729551, commit `e70d4c3`): migraciones 001-003 aplicadas en PG real, repos tenant-scoped, audit append-only y outbox claim/done. Corregido bug real: `authorization` es palabra reservada en PG (columna citada). No cubre la API completa contra PG. |
+| D-02 | Esquema PG portable | `packages/db/src/migrations/pg/001-003`; `adapters/pg.ts`; `packages/db/tests/pg.integration.test.ts`; step CI "Test PostgreSQL integration" (servicio postgres:16) | Cumplido | Verificado en GitHub Actions (run https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48315729551, commit `e70d4c3`): migraciones 001-003 aplicadas en PG real, repos tenant-scoped, audit append-only y outbox claim/done. Corregido bug real: `authorization` es palabra reservada en PG (columna citada). No cubre la API completa contra PG. La API smoke también corre contra PG (commit `893a678`). |
 | D-03 | Invariantes cross-tenant (FK/validación + tests) | guards en repos y use cases; tests DB y API | Parcial | Hay tenant scoping en queries y tests negativos de lectura; no hay constraint DB que impida FK entre tenants ni matriz de tests de escritura cross-tenant para todas las tablas. |
 
 ### 3.11 Tests
@@ -136,7 +136,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
 | X-01 | Unit tests por paquete | `packages/{domain,queue,security,application}/tests/*.test.ts` | Cumplido | Cubren máquinas de estado, policy, approvals, use cases y worker/dispatcher. |
-| X-02 | Integración DB/API | `packages/db/tests/db.integration.test.ts`, `outbox_worker_and_approvals.test.ts`, `pg.integration.test.ts`, `apps/control-plane-api/tests/api.v1.test.ts` | Parcial | Capa DB verificada en SQLite y PostgreSQL (CI); la API y el worker siguen probándose solo sobre SQLite. |
+| X-02 | Integración DB/API | `packages/db/tests/db.integration.test.ts`, `outbox_worker_and_approvals.test.ts`, `pg.integration.test.ts`, `apps/control-plane-api/tests/api.v1.test.ts`, `api.pg.test.ts` | Parcial | API v1 smoke verificada en SQLite y PostgreSQL (CI, commit `893a678`); el worker OODA sigue probándose solo sobre SQLite. |
 | X-03 | E2E Fase 5: goal completo, aprobación→continuación, retry→DLQ→replan, cross-tenant | `apps/control-plane-api/tests/c02.acceptance.test.ts` (CI #25 success, commit `121a6cc`) | Parcial | Suite HTTP de aceptación sobre SQLite verificada en CI: cubre OODA determinista, approval gate y replan; pero siembra estados por DB, no prueba aprobación→continuación automática ni retry→dead_letter→replan y no corre en PG. |
 | X-04 | CI que valide C02 | `.github/workflows/ci.yml` | Parcial | Ejecuta lint/typecheck/build/test en Node 22; sin servicio PostgreSQL y sin E2E dedicado. No se declara su resultado. |
 
