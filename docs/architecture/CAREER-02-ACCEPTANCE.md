@@ -25,7 +25,7 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 
 | Área | Cumplido | Parcial | Pendiente | Total |
 |---|---:|---:|---:|---:|
-| Goal lifecycle | 2 | 2 | 1 | 5 |
+| Goal lifecycle | 3 | 1 | 1 | 5 |
 | Plan | 2 | 0 | 1 | 3 |
 | Task | 4 | 1 | 1 | 6 |
 | Goal evaluation | 0 | 2 | 0 | 2 |
@@ -37,7 +37,7 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Persistencia | 2 | 1 | 0 | 3 |
 | Tests | 1 | 3 | 0 | 4 |
 | Runtime, OODA y autonomía | 0 | 0 | 3 | 3 |
-| **Total** | **19** | **15** | **11** | **45** |
+| **Total** | **20** | **14** | **11** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -48,7 +48,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
 | G-01 | Máquina de estados goal completa e invariantes de transición | `packages/domain/src/state-machines.ts` (`GOAL_TRANSITIONS`); test `packages/domain/tests/domain.test.ts` ("goal state transitions") | Cumplido | Cubre `draft`, `planned`, `in_progress`, `evaluating`, `pending_approval`, `blocked`, `replanning`, `completed`, `failed`, `cancelled`, `rejected`. |
-| G-02 | Ciclo de vida ejecutable por API: `draft→planned→in_progress→evaluating→completed/failed/blocked` y `pending_approval` | `apps/control-plane-api/src/main.ts` (rutas de §7.1 parciales); `apps/control-plane-api/tests/c02.acceptance.test.ts` | Parcial | `draft→planned` y `replanning→planned` sí; `planned→in_progress`, `pending_approval`, `cancel` y `rejected` no tienen endpoint. Los tests siembran estado con `updateGoalStatus` directo sobre DB. |
+| G-02 | Ciclo de vida ejecutable por API: `draft→planned→in_progress→evaluating→completed/failed/blocked` y `pending_approval` | `apps/control-plane-api/src/main.ts` (`POST /v1/goals/:id/transition`); `apps/control-plane-api/tests/lifecycle.test.ts` | Cumplido | El endpoint genérico de transición valida con la máquina de estados (400 status desconocido, 409 transición inválida, no-op mismo estado) y cubre `planned→in_progress→evaluating`, `pending_approval`, `cancel`, `rejected`, etc. Verificado en CI (commit `c889571`). |
 | G-03 | Replanning: `failed/blocked/evaluating → replanning → planned` con plan nuevo | `packages/application/src/use-cases/replan-goal.ts`; tests `packages/application/tests/use-cases.test.ts` (replan) y `apps/control-plane-api/tests/api.v1.test.ts` ("application replan") | Cumplido | El límite de replans no se aplica (ver G-05). |
 | G-04 | `goal.completed_at` solo en cierre validado | `packages/db/src/repos/goals.ts` (columna y `updateGoalStatus`); `packages/application/src/use-cases/evaluate-goal.ts` | Parcial | Ningún llamador pasa `completedAt`; `evaluateGoal` marca `completed` sin setear `completed_at`. No hay trigger DB que lo exija. |
 | G-05 | Límites de goal: `max_replans`, `autonomy_level`, presupuesto | `packages/config/src/index.ts` (`defaultMaxReplans`); constraints aceptadas en `main.ts` | Pendiente | `max_replans`, `autonomy_level` y `budget_max` se almacenan pero ningún módulo los lee (búsqueda sin coincidencias en `apps/` y `packages/`). |
@@ -87,7 +87,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | A-02 | Policy gate en creación/dispatch de tareas y `POST /v1/policies/evaluate` | `main.ts`; `application-runtime.ts` (`DbPolicy`) | Pendiente | La policy solo se consulta en `requestApproval`; no hay endpoint de evaluación ni gate en creación/dispatch de tareas. |
 | A-03 | Approval request/decision con payload-hash binding | `main.ts` (`/v1/approvals`, `/v1/approvals/:id/decision`); `packages/security/src/approvals.ts`; tests API y `c02.acceptance.test.ts` | Parcial | El mismatch de hash ⇒ 409 y approve/reject funcionan. Pero el hash persistido cubre tenant+subject+reason+requested_by (`application-runtime.ts`) y no `action_type` ni expiración, a diferencia de §10.3 del diseño. |
 | A-04 | Tenant scope en approvals | repo `approvals.ts`; test API cross-tenant (403); test DB de approvals | Cumplido | Lecturas y escrituras filtran `tenant_id`; la decisión cross-tenant se rechaza en el guard.|
-| A-05 | Expiración de aprobaciones | `expireApprovalRequest` (`security/approvals.ts`) y su test unit | Parcial | La lógica existe, pero no hay job/worker que la invoque y la API no fija `expires_at` al crear la solicitud. |
+| A-05 | Expiración de aprobaciones | `expireApprovalRequest` (`security/approvals.ts`); `expireApprovals` + handler `axyron.approval.expiry_sweep.v1` (`apps/control-plane-api/src/worker.ts`); tests `worker.test.ts` | Parcial | Lógica y job de worker implementados y probados; el sweep periódico está desactivado por defecto (`sweepIntervalMs`) y la API aún no fija `expires_at` al crear la solicitud. |
 | A-06 | Actor autorizado (owner/admin) para decidir | `main.ts` (endpoint de decisión) | Pendiente | Solo se valida tenant; no se consulta rol ni membership. `ensureTenant` crea membership `owner` pero no se usa para AuthZ. |
 
 ### 3.6 Outbox y worker
@@ -96,7 +96,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 |---|---|---|---|---|
 | O-01 | Outbox transaccional: estado de dominio + evento en la misma transacción | `packages/application/src/use-cases/*` (`uow.run`); `main.ts` (`db.transaction` + `recordMutationSideEffects`); `packages/db/src/repos/outbox.ts` | Parcial | La estructura es correcta, pero no hay test que pruebe atomicidad/rollback estado+outbox, que es la verificación exigida en Fase 1.4. |
 | O-02 | Worker/dispatcher: lease, routing, idempotencia, retry/backoff, DLQ, heartbeat y stop | `packages/queue/src/dispatcher.ts`, `worker.ts`; tests de `packages/queue`; test DB del outbox worker | Cumplido | Librería probada con store in-memory y adaptador SQLite. Entrega at-least-once; heartbeat best-effort; sin `SKIP LOCKED` (ADR-010).|
-| O-03 | Worker cableado en la app: proceso, handlers y job periódico `goal.evaluate` | `apps/control-plane-api/src/worker.ts`, `apps/control-plane-api/tests/worker.test.ts` (CI #27 success, commit `62cf84e`) | Parcial | Entrypoint `startOutboxWorker` con `WorkerRuntime`+`OutboxDispatcher` y handlers reales: `axyron.task.evaluated.v1` → `evaluateGoal` (EVIDENCE_REQUIRED ⇒ skipped), `axyron.goal.evaluated.v1` → decisión de recomendación de replan, y eventos sin handler ⇒ retry/DLQ. Falta: proceso/scheduler desplegado que lo arranque, job periódico y supervisión. |
+| O-03 | Worker cableado en la app: proceso, handlers y job periódico `goal.evaluate` | `apps/control-plane-api/src/worker.ts`, `src/worker-main.ts`, `tests/worker.test.ts`, `tests/worker-main.test.ts` (CI verde, commit `c889571`) | Parcial | Entrypoint de proceso (`npm run worker`) con config/env, señales y stop graceful; handlers OODA reales, sweep de expiración opcional y retry/DLQ. Falta: scheduler/despliegue del proceso, activar el sweep por defecto y supervisión. |
 | O-04 | Operación de dead-letter (reproceso, alerting) | ADR-010 (§Riesgos y limitaciones) | Pendiente | No hay herramienta de reproceso ni alertas.|
 
 ### 3.7 Audit
