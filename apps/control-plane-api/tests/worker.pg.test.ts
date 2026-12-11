@@ -124,6 +124,9 @@ test("outbox worker dispatches task.evaluated on postgres", { skip: PG_URL ? fal
     idempotencyKey: `task:${taskId}`,
   });
 
+
+  const worker = await startParkedWorker(t, server);
+
   await enqueueOutboxEvent(server.db, {
     id: "evt_pg_worker",
     tenantId: TENANT,
@@ -136,8 +139,6 @@ test("outbox worker dispatches task.evaluated on postgres", { skip: PG_URL ? fal
     payload: { goal_id: goalId, tenant_id: TENANT, to_status: "succeeded" },
     availableAt: new Date(0).toISOString(),
   });
-
-  const worker = await startParkedWorker(t, server);
   const result = await worker.dispatchOnce();
   assert.equal(result.claimed, 1);
   assert.equal(result.succeeded, 1);
