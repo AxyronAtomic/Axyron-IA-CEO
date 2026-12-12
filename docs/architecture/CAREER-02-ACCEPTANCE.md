@@ -30,14 +30,14 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Task | 6 | 0 | 0 | 6 |
 | Goal evaluation | 1 | 1 | 0 | 2 |
 | Policy y approvals | 6 | 0 | 0 | 6 |
-| Outbox y worker | 3 | 1 | 0 | 4 |
+| Outbox y worker | 4 | 0 | 0 | 4 |
 | Audit | 3 | 0 | 0 | 3 |
-| Auth y tenant guard | 2 | 1 | 0 | 3 |
+| Auth y tenant guard | 3 | 0 | 0 | 3 |
 | Idempotencia | 3 | 0 | 0 | 3 |
 | Persistencia | 3 | 0 | 0 | 3 |
 | Tests | 3 | 1 | 0 | 4 |
 | Runtime, OODA y autonomía | 1 | 1 | 1 | 3 |
-| **Total** | **40** | **4** | **1** | **45** |
+| **Total** | **42** | **2** | **1** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -96,7 +96,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 |---|---|---|---|---|
 | O-01 | Outbox transaccional: estado de dominio + evento en la misma transacción | `packages/application/src/use-cases/*` (`uow.run`); `main.ts` (`db.transaction`); `tests/governance.test.ts` (CI, commit `685d3a1`) | Cumplido | Test de rollback: una mutación rechazada (409) no deja eventos de outbox ni audit persistidos. |
 | O-02 | Worker/dispatcher: lease, routing, idempotencia, retry/backoff, DLQ, heartbeat y stop | `packages/queue/src/dispatcher.ts`, `worker.ts`; tests de `packages/queue`; test DB del outbox worker | Cumplido | Librería probada con store in-memory y adaptador SQLite. Entrega at-least-once; heartbeat best-effort; sin `SKIP LOCKED` (ADR-010).|
-| O-03 | Worker cableado en la app: proceso, handlers y job periódico `goal.evaluate` | `apps/control-plane-api/src/worker.ts`, `worker-main.ts`, `main.ts` (`startServer({worker})`), tests `worker*.test.ts`, `in-process-worker.test.ts` (CI, commit `cdb079b`) | Parcial | Entrypoint de proceso e in-process con config/env, señales, stop graceful, handlers OODA reales, sweep de expiración y retry/DLQ. Falta: scheduler/despliegue real con supervisión y activación por defecto del sweep. |
+| O-03 | Worker cableado en la app: proceso, handlers y job periódico `goal.evaluate` | `worker.ts`, `worker-main.ts`, `main.ts` (`startServer({worker})`), tests `worker*.test.ts`, `in-process-worker.test.ts` (CI, commit `009b97a`) | Cumplido | Proceso e in-process con config/env, señales, stop graceful, handlers OODA reales, sweep de expiración y tick periódico de evaluación de goals. El despliegue/supervisión en producción corresponde a la carrera de infraestructura. |
 | O-04 | Operación de dead-letter (reproceso, alerting) | `packages/db/src/repos/outbox-worker.ts` (`requeueOutboxEvent`); `main.ts` (`POST /v1/outbox/:id/reprocess`); `tests/outbox.admin.test.ts` (CI, commit `685d3a1`) | Cumplido | Reproceso manual por owner/admin con tenant scope y auditoría. Alerting queda como mejora operativa, no como criterio funcional. |
 
 ### 3.7 Audit
@@ -113,7 +113,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 |---|---|---|---|---|
 | S-01 | Auth local-owner (bearer) | `packages/security/src/index.ts` (`LocalOwnerIdentityProvider`); test de security; test API 401 | Cumplido | Token único inyectado por configuración; sin proveedor externo. |
 | S-02 | Tenant guard: header requerido, mismatch 403, sin fuga cross-tenant | `assertTenantAccess`; tests API de aislamiento y de endpoints application | Cumplido | Header/query mismatch y cross-tenant ⇒ 403 antes del lookup. |
-| S-03 | Login/sesión emitida y RBAC por rol | `main.ts` (`resolveMembershipRole`, `requireRole`); `memberships`; `tests/rbac.test.ts` (CI, commit `28b3252`) | Parcial | RBAC por rol activo implementado (lectura para todos, mutaciones operator+, decisiones/replan owner/admin, agent_service limitado). Falta login/emisión de sesión real: el token local-owner es estático. |
+| S-03 | Login/sesión emitida y RBAC por rol | `packages/security/src/session.ts`; `main.ts` (`/v1/auth/login`, `/v1/auth/me`, `requireRole`); `memberships`; `tests/session.test.ts`, `rbac.test.ts` (CI, commit `009b97a`) | Cumplido | Login canjea el token local-owner por una sesión firmada (HMAC) con expiración verificada; RBAC por rol activo (viewer lectura, operator+ mutaciones, owner/admin decisiones/replan). |
 
 ### 3.9 Idempotencia
 
