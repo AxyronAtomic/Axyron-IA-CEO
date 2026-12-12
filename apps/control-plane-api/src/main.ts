@@ -537,6 +537,44 @@ async function requireAuthAndTenant(
   return { auth, tenantId };
 }
 
+export type MembershipRole = "owner" | "admin" | "operator" | "viewer" | "agent_service";
+
+/**
+ * Resolves the caller's role from an active membership. The local owner is
+ * treated as `owner` before the bootstrap membership exists; any other
+ * identity without membership is rejected.
+ */
+async function resolveMembershipRole(
+  db: DbClient | TxClient,
+  auth: AuthContext,
+  tenantId: string,
+): Promise<MembershipRole> {
+  const res = await db.query<{ role: string }>(
+    `SELECT role FROM memberships WHERE tenant_id = ${ph(db.kind, 1)} AND user_id = ${ph(db.kind, 2)} AND status = 'active' LIMIT 1`,
+    [tenantId, auth.actorId],
+  );
+  const raw = res.rows[0]?.role;
+  if (raw === "owner" || raw === "admin" || raw === "operator" || raw === "viewer" || raw === "agent_service") {
+    return raw;
+  }
+  if (auth.authMode === "local-owner") return "owner";
+  throw new AuthError("FORBIDDEN", "No active membership for tenant");
+}
+
+async function requireRole(
+  db: DbClient | TxClient,
+  auth: AuthContext,
+  tenantId: string,
+  allowed: readonly MembershipRole[],
+  action: string,
+): Promise<MembershipRole> {
+  const role = await resolveMembershipRole(db, auth, tenantId);
+  if (!allowed.includes(role)) {
+    throw new AuthError("FORBIDDEN", `Role '${role}' cannot perform ${action}`);
+  }
+  return role;
+}
+
 interface IdempotencyContext {
   key: string;
   route: string;
@@ -955,6 +993,18 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
       // All /v1 routes require auth + tenant guard
       if (pathname === "/v1" || pathname.startsWith("/v1/")) {
         const db = await ensureDb();
+        // RBAC: viewers are read-only; agent_service may only touch task evidence/evaluation.
+        const rbac = await requireAuthAndTenant(req, identityProvider);
+        const rbacRole = await resolveMembershipRole(db, rbac.auth, rbac.tenantId);
+        if (req.method !== "GET") {
+          if (rbacRole === "viewer") {
+            throw new AuthError("FORBIDDEN", "viewer role is read-only");
+          }
+          const agentServicePath = /^\/v1\/tasks\/[^/]+\/(evidence|evaluate)$/.test(pathname);
+          if (rbacRole === "agent_service" && !agentServicePath) {
+            throw new AuthError("FORBIDDEN", "agent_service role is limited to task evidence/evaluation");
+          }
+        }
 
         // --- GET /v1/goals
         if (method === "GET" && pathname === "/v1/goals") {
@@ -1694,6 +1744,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
           const m = method === "POST" ? matchPath(pathname, "/v1/goals/:id/replan") : null;
           if (m) {
             const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            await requireRole(db, auth, tenantId, ["owner", "admin"], "goals.replan");
             const goalId = m.params["id"]!;
             const body = await readJsonBody(req);
             const idem = getIdempotencyContext(req, `POST /v1/goals/${goalId}/replan`, body);
@@ -1815,6 +1866,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
           const m = method === "POST" ? matchPath(pathname, "/v1/approvals/:id/decision") : null;
           if (m) {
             const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            await requireRole(db, auth, tenantId, ["owner", "admin"], "approvals.decide");
             const approvalId = m.params["id"]!;
             const body = await readJsonBody(req);
             const idem = getIdempotencyContext(req, `POST /v1/approvals/${approvalId}/decision`, body);
