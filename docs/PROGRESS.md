@@ -3,14 +3,19 @@
 **Estado:** C01 diseño aceptado. C02 en implementación avanzada (44 de 45 criterios cumplidos: dominio, API, worker OODA con proceso/in-process y tick periódico, RBAC, sesiones firmadas, límites, approvals con expiración, decisiones, PostgreSQL en CI) con **CI verde** en main (commit `009b97a`, run https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48936094844, 2026-12-12). C02 sigue **en curso**: quedan G-05 (presupuesto monetario), R-02 (autonomía completa) y R-03 (LLM, fuera de alcance por diseño).  
 **Carrera activa:** Carrera 02 — AI CEO Core.  
 **Funcionalidad de producto implementada y verificada:** 0% (hay módulos/slice técnico verificados en CI, pero no se declara % funcional de producto hasta cerrar criterios de aceptación de C02 end-to-end e integración real).  
-**Despliegue de producción:** no iniciado.
+**Despliegue de producción:** en curso con Carrera 03 (infraestructura híbrida): artefactos de despliegue local (Docker/Compose) y validación en CI.
+
+**Cierre C02 (42/45 criterios; por qué no está al 100%):**
+- **G-05 (parcial):** `budget_max_usd` solo se almacena. C02 no tiene modelo de costes real (sin proveedores de pago ni LLM por ADR-009), así que cobrar un presupuesto sería inventar la métrica; requiere decisión de producto y una fuente de coste.
+- **R-02 (parcial):** la autonomía existe (worker, tick OODA, límites, approvals con continuación), pero la policy no cubre todos los flujos y la operación supervisada desplegada corresponde a C03/C25.
+- **R-03 (pendiente):** LLM/ModelGateway está fuera del alcance de C02 por diseño (ADR-009 §12); se integra a partir de C14.
 
 ## Estado de carreras
 | Carrera | Estado | Evidencia |
 |---|---|---|
 | 01 — Arquitectura y diseño del sistema | Diseño aceptado por propietario (2026-12-06). Implementación: N/A (carrera documental). | `docs/architecture/C4_CONTEXT_CONTAINER.md`, `docs/architecture/COMPONENTS_AND_FLOWS.md`, `docs/architecture/SERVICE_CATALOG.md`, `docs/architecture/CONTRACTS.md`, `docs/architecture/DOMAIN_MODEL.md`, `docs/architecture/THREAT_MODEL.md`, `docs/architecture/EVOLUTION_PLAN.md`, `docs/adr/README.md`, `docs/adr/ADR-001`..`ADR-009` |
 | 02 — AI CEO Core | En implementación. Fase 0 + Fase 1a verificadas (CI #10). Fase 1b integrada: módulos domain/queue/security + use-cases application + repos approvals/outbox-worker en db + adapters y endpoints `/v1` (replan, approvals, evaluate/application) en API con tests E2E de esos endpoints y suite de aceptación OODA (CI #25 verde, 64 tests). Criterios de aceptación: 18 cumplidos / 15 parciales / 12 pendientes (`CAREER-02-ACCEPTANCE.md`). Pendiente: worker OODA en ejecución real en la app y cierre de criterios parciales/pendientes. | `docs/architecture/CAREER-02-DESIGN.md`, `docs/adr/ADR-009-mvp-runtime-stack-proposal.md`, `docs/adr/ADR-010-outbox-worker-and-approvals-runtime.md`, `apps/control-plane-api/`, `packages/*`, `.github/workflows/ci.yml`, CI #10 https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/47944030091 (`249c6b3`), CI #14 https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48084187153 (`3770d8d`), CI #23 https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48215267738 (`983ff51`) |
-| 03 — Infraestructura híbrida | Pendiente | No iniciada |
+| 03 — Infraestructura híbrida | En curso. Diseño MVP (`CAREER-03-DESIGN.md`) y artefactos de despliegue: Dockerfile multi-stage, Compose (postgres+api+worker con healthchecks), env example y job CI de build de imagen + validación de compose. Pendiente: worker registry/heartbeat (3b) y runbook de operación (3c). | `docs/architecture/CAREER-03-DESIGN.md`, `Dockerfile`, `docker-compose.yml`, `.env.docker.example`, `.github/workflows/ci.yml` |
 | 04 — Entorno autónomo de ejecución | Pendiente | No iniciada |
 | 05 — Repositorios y fábrica de desarrollo | Pendiente | No iniciada |
 | 06 — Herramientas, MCP y Skills | Pendiente | No iniciada |

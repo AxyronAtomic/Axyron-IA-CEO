@@ -79,3 +79,22 @@ jobs:
           fi
           cat /tmp/pg-api-test.log
           exit "$code"
+
+  docker-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build control-plane image
+        run: docker build -t axyron-control-plane:ci .
+
+      - name: Validate compose file
+        env:
+          LOCAL_OWNER_TOKEN: ci-owner-token
+          LOCAL_SESSION_SECRET: ci-session-secret
+        run: docker compose config --quiet
