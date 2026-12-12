@@ -74,6 +74,7 @@ import {
   evaluatePolicy,
   assertTenantAccess,
   parseBearerAuthorization,
+  issueSessionToken,
   rejectApprovalRequest,
   type AuthContext,
   type IdentityProvider,
@@ -1101,6 +1102,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
     tenantId: config.localOwner.tenantId,
     userId: config.localOwner.userId,
     email: config.localOwner.email,
+    sessionSecret: config.localOwner.sessionSecret,
   });
   let dbRef: AnyDb | null = options.db ?? null;
 
@@ -1133,17 +1135,65 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
       // All /v1 routes require auth + tenant guard
       if (pathname === "/v1" || pathname.startsWith("/v1/")) {
         const db = await ensureDb();
-        // RBAC: viewers are read-only; agent_service may only touch task evidence/evaluation.
-        const rbac = await requireAuthAndTenant(req, identityProvider);
-        const rbacRole = await resolveMembershipRole(db, rbac.auth, rbac.tenantId);
-        if (req.method !== "GET") {
-          if (rbacRole === "viewer") {
-            throw new AuthError("FORBIDDEN", "viewer role is read-only");
+        // Login exchanges the local-owner token for a signed session; it is the only unauthenticated /v1 route.
+        if (pathname !== "/v1/auth/login") {
+          // RBAC: viewers are read-only; agent_service may only touch task evidence/evaluation.
+          const rbac = await requireAuthAndTenant(req, identityProvider);
+          const rbacRole = await resolveMembershipRole(db, rbac.auth, rbac.tenantId);
+          if (req.method !== "GET") {
+            if (rbacRole === "viewer") {
+              throw new AuthError("FORBIDDEN", "viewer role is read-only");
+            }
+            const agentServicePath = /^\/v1\/tasks\/[^/]+\/(evidence|evaluate)$/.test(pathname);
+            if (rbacRole === "agent_service" && !agentServicePath) {
+              throw new AuthError("FORBIDDEN", "agent_service role is limited to task evidence/evaluation");
+            }
           }
-          const agentServicePath = /^\/v1\/tasks\/[^/]+\/(evidence|evaluate)$/.test(pathname);
-          if (rbacRole === "agent_service" && !agentServicePath) {
-            throw new AuthError("FORBIDDEN", "agent_service role is limited to task evidence/evaluation");
-          }
+        }
+
+        // --- POST /v1/auth/login (exchange owner token for a signed session)
+        if (method === "POST" && pathname === "/v1/auth/login") {
+          const o = asObject(await readJsonBody(req));
+          const token = asString(o["token"], "token");
+          const identity = await identityProvider.authenticateBearer(token);
+          if (!identity) throw new AuthError("UNAUTHORIZED", "Invalid credentials");
+          const secret = config.localOwner.sessionSecret;
+          if (!secret) throw new DomainError("SESSION_NOT_CONFIGURED", "LOCAL_SESSION_SECRET is not configured", 400);
+          const ttlRaw = o["expires_in_ms"];
+          const ttlMs = typeof ttlRaw === "number" && Number.isInteger(ttlRaw) && ttlRaw > 0
+            ? Math.min(ttlRaw as number, 30 * 24 * 60 * 60 * 1000)
+            : 8 * 60 * 60 * 1000;
+          const session = issueSessionToken({
+            secret, tenantId: identity.tenantId, actorId: identity.actorId,
+            actorType: identity.actorType, subject: identity.subject, ttlMs,
+          });
+          const role = await resolveMembershipRole(db, identity, identity.tenantId);
+          sendJson(res, 200, {
+            ok: true,
+            data: {
+              session_token: session.token,
+              expires_at: session.expires_at,
+              identity: { tenant_id: identity.tenantId, actor_id: identity.actorId, subject: identity.subject },
+              role,
+            },
+            requestId, correlationId,
+          }, baseHeaders);
+          return;
+        }
+
+        // --- GET /v1/auth/me
+        if (method === "GET" && pathname === "/v1/auth/me") {
+          const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+          const role = await resolveMembershipRole(db, auth, tenantId);
+          sendJson(res, 200, {
+            ok: true,
+            data: {
+              identity: { tenant_id: tenantId, actor_id: auth.actorId, subject: auth.subject, actor_type: auth.actorType },
+              role,
+            },
+            requestId, correlationId,
+          }, baseHeaders);
+          return;
         }
 
         // --- GET /v1/goals

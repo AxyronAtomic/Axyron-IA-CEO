@@ -3,6 +3,8 @@
  * No secrets are stored here; callers inject configured values.
  */
 
+import { verifySessionToken } from "./session.ts";
+
 export type AuthMode = "local-owner";
 
 export interface AuthContext {
@@ -23,6 +25,8 @@ export interface LocalOwnerIdentityConfig {
   tenantId: string;
   userId: string;
   email: string;
+  /** When set, signed session tokens (see ./session.ts) are accepted too. */
+  sessionSecret?: string | undefined;
 }
 
 /**
@@ -32,10 +36,12 @@ export interface LocalOwnerIdentityConfig {
 export class LocalOwnerIdentityProvider implements IdentityProvider {
   public readonly mode: AuthMode = "local-owner";
   private readonly token: string | undefined;
+  private readonly sessionSecret: string | undefined;
   private readonly ctx: AuthContext;
 
   constructor(config: LocalOwnerIdentityConfig) {
     this.token = config.token;
+    this.sessionSecret = config.sessionSecret;
     this.ctx = {
       tenantId: config.tenantId,
       actorId: config.userId,
@@ -46,20 +52,20 @@ export class LocalOwnerIdentityProvider implements IdentityProvider {
   }
 
   async authenticateBearer(token: string): Promise<AuthContext | null> {
-    if (!this.token) return null; // auth not configured => deny
-    if (!token || token.length !== this.token.length) {
-      // constant-time-ish compare for same-length; length check avoids throwing on timingSafeEqual
-      // but we still avoid leaking config. Use manual constant compare.
-      if (!this.token) return null;
-      // fallthrough to safe compare path below only when lengths match
+    if (!token) return null;
+    // Static local-owner token (constant-time-ish compare).
+    if (this.token && token.length === this.token.length) {
+      let diff = 0;
+      for (let i = 0; i < token.length; i++) {
+        diff |= token.charCodeAt(i) ^ this.token.charCodeAt(i);
+      }
+      if (diff === 0) return { ...this.ctx };
     }
-    if (token.length !== this.token.length) return null;
-    let diff = 0;
-    for (let i = 0; i < token.length; i++) {
-      diff |= token.charCodeAt(i) ^ this.token.charCodeAt(i);
+    // Signed session tokens, when a session secret is configured.
+    if (this.sessionSecret) {
+      return verifySessionToken({ secret: this.sessionSecret, token });
     }
-    if (diff !== 0) return null;
-    return { ...this.ctx };
+    return null;
   }
 }
 
@@ -95,3 +101,4 @@ export function assertTenantAccess(ctx: AuthContext, requestedTenantId: string |
 
 export * from "./policy.ts";
 export * from "./approvals.ts";
+export * from "./session.ts";
