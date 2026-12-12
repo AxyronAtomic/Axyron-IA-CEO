@@ -583,6 +583,38 @@ async function requireRole(
   return role;
 }
 
+/** Records a CEO Core decision (append-only `decisions` table). */
+async function recordCeoDecision(
+  db: DbClient | TxClient,
+  input: {
+    tenantId: string;
+    actor: AuthContext;
+    decisionType: string;
+    summary: string;
+    rationale?: string | undefined;
+    goalId?: string | undefined;
+    planId?: string | undefined;
+    taskId?: string | undefined;
+    inputRefs?: unknown[] | undefined;
+    output?: Record<string, unknown> | undefined;
+  },
+): Promise<void> {
+  await insertDecision(db, {
+    id: newId("decision"),
+    tenantId: input.tenantId,
+    ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
+    ...(input.planId !== undefined ? { planId: input.planId } : {}),
+    ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+    actorType: input.actor.actorType,
+    actorId: input.actor.actorId,
+    decisionType: input.decisionType,
+    summary: input.summary,
+    ...(input.rationale !== undefined ? { rationale: input.rationale } : {}),
+    ...(input.inputRefs !== undefined ? { inputRefs: input.inputRefs } : {}),
+    ...(input.output !== undefined ? { output: input.output } : {}),
+  });
+}
+
 const AUTONOMY_LEVELS = ["supervised", "semi_autonomous", "autonomous"] as const;
 type AutonomyLevel = (typeof AUTONOMY_LEVELS)[number];
 
@@ -1821,6 +1853,12 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             );
             const taskRow = await getTaskById(db, tenantId, taskId);
             if (!taskRow) throw new DomainError("INTERNAL_ERROR", "Task not persisted", 500);
+            await recordCeoDecision(db, {
+              tenantId, actor: auth, decisionType: "task_evaluation",
+              summary: `Task ${taskId} evaluated as ${result.task.status}`,
+              goalId: result.task.goal_id, taskId,
+              output: { task_status: result.task.status, evaluation_status: result.evaluation.status },
+            });
             await recordAuditOnly(db, {
               tenantId, actor: auth, action: "evaluated", targetType: "task", targetId: taskId,
               correlationId, requestId,
@@ -1854,6 +1892,12 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             );
             const goalRow = await getGoalById(db, tenantId, goalId);
             if (!goalRow) throw new DomainError("INTERNAL_ERROR", "Goal not persisted", 500);
+            await recordCeoDecision(db, {
+              tenantId, actor: auth, decisionType: "goal_evaluation",
+              summary: `Goal ${goalId} evaluated as ${result.goal.status}`,
+              goalId,
+              output: { goal_status: result.goal.status, task_summary: result.task_summary },
+            });
             await recordAuditOnly(db, {
               tenantId, actor: auth, action: "evaluated", targetType: "goal", targetId: goalId,
               correlationId, requestId,
@@ -1926,6 +1970,13 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             const goalRow = await getGoalById(db, tenantId, goalId);
             const planRow = await getPlanById(db, tenantId, result.new_plan.plan_id);
             if (!goalRow || !planRow) throw new DomainError("INTERNAL_ERROR", "Replan persistence failed", 500);
+            await recordCeoDecision(db, {
+              tenantId, actor: auth, decisionType: "goal_replan",
+              summary: `Goal ${goalId} replanned into plan v${planRow.version}`,
+              goalId, planId: planRow.id,
+              ...(summary !== undefined ? { rationale: summary } : {}),
+              output: { superseded_plan_ids: result.superseded_plan_ids },
+            });
             await recordAuditOnly(db, {
               tenantId, actor: auth, action: "replanned", targetType: "goal", targetId: goalId,
               correlationId, requestId,
@@ -2021,6 +2072,13 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
           );
           const row = await getApprovalRequestById(db, tenantId, result.approval.approval_request_id);
           if (!row) throw new DomainError("INTERNAL_ERROR", "Approval request not persisted", 500);
+          await recordCeoDecision(db, {
+            tenantId, actor: auth, decisionType: "approval_request",
+            summary: `Approval requested for ${action}`,
+            ...(goalId !== undefined ? { goalId } : {}),
+            ...(taskId !== undefined ? { taskId } : {}),
+            output: { approval_id: row.id, policy_reason: result.policy_reason, risk_level: riskLevel },
+          });
           await recordAuditOnly(db, {
             tenantId, actor: auth, action: "requested", targetType: "approval", targetId: row.id,
             correlationId, requestId,
@@ -2089,6 +2147,11 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               await continueApprovalSubject(tx, {
                 tenantId, approvalId, decision, actor: auth, correlationId, requestId,
                 approval: { subjectType: decided.request.subjectType, subjectId: decided.request.subjectId },
+              });
+              await recordCeoDecision(tx, {
+                tenantId, actor: auth, decisionType: "approval_decision",
+                summary: `Approval ${approvalId} ${decided.decision.decision}`,
+                output: { decision: decided.decision.decision, request_status: decided.request.status },
               });
               await recordMutationSideEffects(tx, {
                 tenantId, actor: auth, action: "decided", targetType: "approval", targetId: approvalId,
