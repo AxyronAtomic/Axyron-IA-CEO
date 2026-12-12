@@ -1,16 +1,18 @@
 import {
   DomainError,
   assertGoalTransition,
+  assertPlanTransition,
   buildOutboxEventForType,
   evaluateGoalSuccess,
 } from "@axyron/domain";
 import type { Evidence, Goal, GoalEvaluation, Task } from "@axyron/domain";
-import type { ClockPort, EvidenceRepositoryPort, GoalRepositoryPort, IdPort, OutboxPort, TaskRepositoryPort, UnitOfWorkPort } from "../ports.ts";
+import type { ClockPort, EvidenceRepositoryPort, GoalRepositoryPort, IdPort, OutboxPort, PlanRepositoryPort, TaskRepositoryPort, UnitOfWorkPort } from "../ports.ts";
 import { PRODUCER, assertFound, assertGoalTenant } from "./shared.ts";
 
 export interface EvaluateGoalDeps {
   goals: GoalRepositoryPort;
   tasks: TaskRepositoryPort;
+  plans: PlanRepositoryPort;
   evidence: EvidenceRepositoryPort;
   outbox: OutboxPort;
   clock: ClockPort;
@@ -133,6 +135,18 @@ export async function evaluateGoal(deps: EvaluateGoalDeps, input: {
     }
 
     assertGoalTransition(current.status, nextStatus);
+
+    // Close the goal's active plan with the goal outcome.
+    if (nextStatus === "completed" || nextStatus === "failed") {
+      const planStatus = nextStatus === "completed" ? "completed" : "failed";
+      const plans = await deps.plans.listByGoal(input.tenant_id, input.goal_id);
+      for (const plan of plans) {
+        if (plan.status !== "active") continue;
+        assertPlanTransition(plan.status, planStatus);
+        await deps.plans.save({ ...plan, status: planStatus, updated_at: now });
+      }
+    }
+
     const updated: Goal = {
       ...current,
       status: nextStatus,

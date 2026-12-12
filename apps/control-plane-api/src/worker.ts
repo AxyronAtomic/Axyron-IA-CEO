@@ -225,6 +225,7 @@ export function createOutboxHandlers(deps: OutboxHandlerDeps): JobHandler<unknow
           {
             goals: ports.goals,
             tasks: ports.tasks,
+            plans: ports.plans,
             evidence: ports.evidence,
             outbox: ports.outbox,
             clock: ports.clock,

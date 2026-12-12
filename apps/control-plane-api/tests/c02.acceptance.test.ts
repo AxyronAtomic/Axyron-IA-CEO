@@ -220,6 +220,7 @@ test("C02 OODA: goal -> plan -> tasks -> evidence -> application evaluations com
   assert.equal(goalEvaluated.json.data.evaluation.status, "satisfied");
   const completedGoal = await getJson(`${server.url}/v1/goals/${goalId}`);
   assert.ok(completedGoal.json.data.goal.completed_at, "completed goal must set completed_at");
+  assert.equal(completedGoal.json.data.plans[0]?.status, "completed", "active plan closes with the goal");
   assert.deepEqual(goalEvaluated.json.data.task_summary, {
     total: 2,
     satisfied: 2,
@@ -366,6 +367,7 @@ test("C02 observability: audit trail and outbox events cover the whole OODA cycl
   assert.equal(goalEval.json.data.goal.status, "completed");
   const completedGoal = await getJson(`${server.url}/v1/goals/${goalId}`);
   assert.ok(completedGoal.json.data.goal.completed_at, "completed goal must set completed_at");
+  assert.equal(completedGoal.json.data.plans[0]?.status, "completed", "active plan closes with the goal");
 
   // --- approval request + decision
   const approvalReq = await postJson(`${server.url}/v1/approvals`, {

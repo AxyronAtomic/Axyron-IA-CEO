@@ -66,6 +66,7 @@ import {
   AuthError,
   LocalOwnerIdentityProvider,
   approveApprovalRequest,
+  evaluatePolicy,
   assertTenantAccess,
   parseBearerAuthorization,
   rejectApprovalRequest,
@@ -617,6 +618,66 @@ async function assertActionBudget(
   }
 }
 
+type PolicyRisk = "low" | "medium" | "high";
+
+interface PolicyActionInput {
+  type: string;
+  riskLevel?: PolicyRisk;
+  category?: string;
+  highImpact?: boolean;
+  resource?: string;
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Evaluates an action with the policy engine and enforces the outcome:
+ * deny => 403, require_approval => needs an approved, unexpired approval bound
+ * to the subject and action type (409 otherwise).
+ */
+async function assertPolicyAllows(
+  db: DbClient | TxClient,
+  auth: AuthContext,
+  tenantId: string,
+  action: PolicyActionInput,
+  subject?: { kind: "goal" | "task"; id: string },
+): Promise<void> {
+  const evaluation = evaluatePolicy(
+    {
+      type: action.type,
+      tenantId,
+      ...(action.riskLevel !== undefined ? { riskLevel: action.riskLevel } : {}),
+      ...(action.category !== undefined ? { category: action.category } : {}),
+      ...(action.highImpact ? { highImpact: true } : {}),
+      ...(action.resource !== undefined ? { resource: action.resource } : {}),
+      ...(action.metadata !== undefined ? { metadata: action.metadata } : {}),
+    },
+    {
+      auth: { tenantId: auth.tenantId, actorId: auth.actorId, actorType: auth.actorType, authMode: auth.authMode },
+      channel: "internal",
+    },
+  );
+  if (evaluation.decision === "deny") {
+    throw new DomainError("POLICY_DENIED", evaluation.reasons.join("; ") || "Action denied by policy", 403, {
+      matched_rules: evaluation.matchedRules,
+    });
+  }
+  if (evaluation.decision === "require_approval") {
+    if (subject) {
+      const approved = await listApprovalRequests(db, { tenantId, status: "approved", limit: 100 });
+      const now = nowIso();
+      const usable = approved.find((approval) =>
+        approval.subject_id === subject.id &&
+        approval.action_type === action.type &&
+        (approval.expires_at === null || approval.expires_at > now),
+      );
+      if (usable) return;
+    }
+    throw new DomainError("APPROVAL_REQUIRED", `Action ${action.type} requires an approved approval`, 409, {
+      approval_action: action.type,
+    });
+  }
+}
+
 interface IdempotencyContext {
   key: string;
   route: string;
@@ -1106,6 +1167,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               await assertActionBudget(tx, tenantId, goal, (input.plan?.tasks ?? []).length);
 
               for (const t of (input.plan?.tasks ?? [])) {
+                await assertPolicyAllows(tx, auth, tenantId, { type: "task.create", riskLevel: t.riskLevel ?? "low", resource: `goal:${goalId}` }, { kind: "goal", id: goalId });
                 const task = await createTask(tx, {
                   id: newId("task"),
                   tenantId,
@@ -1312,6 +1374,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
 
               const tasks: TaskRow[] = [];
               for (const t of (input.tasks ?? [])) {
+                await assertPolicyAllows(tx, auth, tenantId, { type: "task.create", riskLevel: t.riskLevel ?? "low", resource: `goal:${goal.id}` }, { kind: "goal", id: goal.id });
                 const task = await createTask(tx, {
                   id: newId("task"),
                   tenantId,
@@ -1375,6 +1438,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               const goal = await getGoalById(tx, tenantId, plan.goal_id);
               if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
               await assertActionBudget(tx, tenantId, goal, 1);
+              await assertPolicyAllows(tx, auth, tenantId, { type: "task.create", riskLevel: input.riskLevel ?? "low", resource: `plan:${plan.id}` }, { kind: "goal", id: plan.goal_id });
               const task = await createTask(tx, {
                 id: newId("task"),
                 tenantId,
@@ -1424,6 +1488,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               const goal = await getGoalById(tx, tenantId, goalId);
               if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
               await assertActionBudget(tx, tenantId, goal, 1);
+              await assertPolicyAllows(tx, auth, tenantId, { type: "task.create", riskLevel: input.riskLevel ?? "low", resource: `goal:${goalId}` }, { kind: "goal", id: goalId });
               let planId = goal.current_plan_id;
               if (!planId) {
                 const plans = await listPlansByGoal(tx, tenantId, goalId);
@@ -1765,7 +1830,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
             const ports = createDbApplicationPorts(db, { tenantId, actorId: auth.actorId, actorType: auth.actorType });
             const result = await evaluateGoal(
-              { goals: ports.goals, tasks: ports.tasks, evidence: ports.evidence, outbox: ports.outbox, clock: ports.clock, ids: ports.ids, uow: ports.uow },
+              { goals: ports.goals, tasks: ports.tasks, plans: ports.plans, evidence: ports.evidence, outbox: ports.outbox, clock: ports.clock, ids: ports.ids, uow: ports.uow },
               { tenant_id: tenantId, goal_id: goalId, evaluated_by: auth.actorId },
             );
             const goalRow = await getGoalById(db, tenantId, goalId);
@@ -1856,6 +1921,38 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             sendJson(res, 201, responseBody, baseHeaders);
             return;
           }
+        }
+
+        // --- POST /v1/policies/evaluate (dry-run policy decision)
+        if (method === "POST" && pathname === "/v1/policies/evaluate") {
+          const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+          const body = await readJsonBody(req);
+          const o = asObject(body);
+          const actionInput = o["action"] !== undefined ? asObject(o["action"], "action") : o;
+          const actionType = asString(actionInput["type"], "action.type");
+          const targetTenant = asOptionalString(actionInput["tenant_id"], "action.tenant_id");
+          const riskRaw = asOptionalString(actionInput["risk_level"], "action.risk_level") ?? "low";
+          if (!["low", "medium", "high"].includes(riskRaw)) {
+            throw new DomainError("VALIDATION_ERROR", "action.risk_level invalid", 400);
+          }
+          const category = asOptionalString(actionInput["category"], "action.category");
+          const resource = asOptionalString(actionInput["resource"], "action.resource");
+          const evaluation = evaluatePolicy(
+            {
+              type: actionType,
+              tenantId: targetTenant ?? tenantId,
+              riskLevel: riskRaw as PolicyRisk,
+              ...(category !== undefined ? { category } : {}),
+              ...(actionInput["high_impact"] === true ? { highImpact: true } : {}),
+              ...(resource !== undefined ? { resource } : {}),
+            },
+            {
+              auth: { tenantId: auth.tenantId, actorId: auth.actorId, actorType: auth.actorType, authMode: auth.authMode },
+              channel: "internal",
+            },
+          );
+          sendJson(res, 200, { ok: true, data: evaluation, requestId, correlationId }, baseHeaders);
+          return;
         }
 
         // --- POST /v1/approvals (application use case: requestApproval)

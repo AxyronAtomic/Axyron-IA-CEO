@@ -168,3 +168,56 @@ test("goal constraints are validated", async (t) => {
   });
   assert.equal(badBudget.res.status, 400);
 });
+
+
+test("policy gate: evaluate endpoint and high-risk task creation requires approval", async (t) => {
+  const server = await boot(t);
+
+  const allow = await postJson(`${server.url}/v1/policies/evaluate`, {
+    action: { type: "task.create", risk_level: "low" },
+  });
+  assert.equal(allow.res.status, 200);
+  assert.equal(allow.json.data.decision, "allow");
+
+  const payment = await postJson(`${server.url}/v1/policies/evaluate`, {
+    action: { type: "payment.execute", risk_level: "high" },
+  });
+  assert.equal(payment.json.data.decision, "require_approval");
+
+  const crossTenant = await postJson(`${server.url}/v1/policies/evaluate`, {
+    action: { type: "task.create", tenant_id: "tenant_other" },
+  });
+  assert.equal(crossTenant.json.data.decision, "deny");
+
+  // High-risk task creation is gated by policy.
+  const goalRes = await postJson(`${server.url}/v1/goals`, baseGoal);
+  assert.equal(goalRes.res.status, 201);
+  const goalId = goalRes.json.data.goal.id as string;
+
+  const denied = await postJson(`${server.url}/v1/goals/${goalId}/plans`, {
+    rationale: "risky plan",
+    tasks: [{ title: "risky", risk_level: "high" }],
+  });
+  assert.equal(denied.res.status, 409);
+  assert.equal(denied.json.error.code, "APPROVAL_REQUIRED");
+  assert.equal(denied.json.error.details.approval_action, "task.create");
+
+  const approvalReq = await postJson(`${server.url}/v1/approvals`, {
+    goal_id: goalId,
+    reason: "risky task",
+    action: "task.create",
+    risk_level: "high",
+  });
+  assert.equal(approvalReq.res.status, 201);
+  const decision = await postJson(`${server.url}/v1/approvals/${approvalReq.json.data.approval.id}/decision`, {
+    decision: "approve",
+    payload_hash: approvalReq.json.data.approval.payload_hash,
+  });
+  assert.equal(decision.res.status, 200);
+
+  const allowed = await postJson(`${server.url}/v1/goals/${goalId}/plans`, {
+    rationale: "risky plan",
+    tasks: [{ title: "risky", risk_level: "high" }],
+  });
+  assert.equal(allowed.res.status, 201);
+});
