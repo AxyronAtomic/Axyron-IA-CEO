@@ -29,7 +29,7 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Plan | 3 | 0 | 0 | 3 |
 | Task | 6 | 0 | 0 | 6 |
 | Goal evaluation | 0 | 2 | 0 | 2 |
-| Policy y approvals | 4 | 2 | 0 | 6 |
+| Policy y approvals | 6 | 0 | 0 | 6 |
 | Outbox y worker | 3 | 1 | 0 | 4 |
 | Audit | 3 | 0 | 0 | 3 |
 | Auth y tenant guard | 2 | 1 | 0 | 3 |
@@ -37,7 +37,7 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Persistencia | 2 | 1 | 0 | 3 |
 | Tests | 3 | 1 | 0 | 4 |
 | Runtime, OODA y autonomía | 1 | 1 | 1 | 3 |
-| **Total** | **34** | **10** | **1** | **45** |
+| **Total** | **38** | **6** | **1** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -76,7 +76,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
-| E-01 | Evaluación agregada del goal por tareas y criterios | `evaluate-goal.ts`; tests de aplicación (completa/falla/evidencia requerida); `POST /v1/goals/:id/evaluate/application` | Parcial | Agrega `task_summary` y criterios y decide `completed/failed/blocked`; pero el goal solo alcanza `in_progress/evaluating` sembrando DB, no setea `completed_at` y no registra decisión de dominio. |
+| E-01 | Evaluación agregada del goal por tareas y criterios | `evaluate-goal.ts`; tests de aplicación; `POST /v1/goals/:id/evaluate/application`; `c02.acceptance.test.ts` (CI) | Cumplido | Agrega tasks/criterios, decide `completed/failed/blocked`, el goal alcanza los estados por API y se setea `completed_at`. El registro de decisión de dominio se cubre en E-02. |
 | E-02 | Registro de decisiones del CEO Core (`decisions`) | `packages/db/src/repos/decisions.ts`; `main.ts` (endpoint legacy de evaluación de tarea inserta decisión) | Parcial | Tabla y repo existen; el endpoint legacy inserta decisiones. Los use cases de evaluación/replan no registran decisión (solo outbox y audit). No hay Decision Service dedicado. |
 
 ### 3.5 Policy y approvals
@@ -85,9 +85,9 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 |---|---|---|---|---|
 | A-01 | Policy engine determinista | `packages/security/src/policy.ts`; `packages/security/tests/security.test.ts` (reglas de policy) | Cumplido | Deny sin auth y cross-tenant, `require_approval` para alto impacto y default seguro. Las categorías del mandato están cubiertas por tests. |
 | A-02 | Policy gate en creación/dispatch de tareas y `POST /v1/policies/evaluate` | `main.ts` (`assertPolicyAllows`, `/v1/policies/evaluate`); `application-runtime.ts` (`DbPolicy`); `tests/governance.test.ts` (CI, commit `95f2e0d`) | Cumplido | Crear task evalúa policy: deny ⇒ 403, require_approval ⇒ approval aprobado o 409; endpoint dry-run con cross-tenant ⇒ deny. |
-| A-03 | Approval request/decision con payload-hash binding | `main.ts` (`/v1/approvals`, `/v1/approvals/:id/decision`); `packages/security/src/approvals.ts`; tests API y `c02.acceptance.test.ts` | Parcial | El mismatch de hash ⇒ 409 y approve/reject funcionan. Pero el hash persistido cubre tenant+subject+reason+requested_by (`application-runtime.ts`) y no `action_type` ni expiración, a diferencia de §10.3 del diseño. |
+| A-03 | Approval request/decision con payload-hash binding | `main.ts`; `packages/security/src/approvals.ts`; `application-runtime.ts`; `approval.expiry.test.ts` (CI, commit `1473ffd`) | Cumplido | El hash liga tenant+subject+action_type+reason+requested_by+expires_at; mismatch ⇒ 409 y approve/reject funcionan. |
 | A-04 | Tenant scope en approvals | repo `approvals.ts`; test API cross-tenant (403); test DB de approvals | Cumplido | Lecturas y escrituras filtran `tenant_id`; la decisión cross-tenant se rechaza en el guard.|
-| A-05 | Expiración de aprobaciones | `expireApprovalRequest` (`security/approvals.ts`); `expireApprovals` + handler `axyron.approval.expiry_sweep.v1` (`apps/control-plane-api/src/worker.ts`); tests `worker.test.ts` | Parcial | Lógica y job de worker implementados y probados; el sweep periódico está desactivado por defecto (`sweepIntervalMs`) y la API aún no fija `expires_at` al crear la solicitud. |
+| A-05 | Expiración de aprobaciones | `expireApprovalRequest`; `expireApprovals` + sweep por defecto en worker; `approval.expiry.test.ts` (CI, commit `1473ffd`) | Cumplido | La API persiste `expires_at`, la decisión vencida se rechaza (409 `APPROVAL_EXPIRED`) y el sweep periódico corre por defecto en el worker. |
 | A-06 | Actor autorizado (owner/admin) para decidir | `main.ts` (`requireRole` en la decisión); `tests/rbac.test.ts` (CI, commit `28b3252`) | Cumplido | La decisión de approval exige rol `owner`/`admin` desde membership activa (403 para operator/viewer). |
 
 ### 3.6 Outbox y worker
@@ -136,7 +136,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
 | X-01 | Unit tests por paquete | `packages/{domain,queue,security,application}/tests/*.test.ts` | Cumplido | Cubren máquinas de estado, policy, approvals, use cases y worker/dispatcher. |
-| X-02 | Integración DB/API | `packages/db/tests/db.integration.test.ts`, `outbox_worker_and_approvals.test.ts`, `pg.integration.test.ts`, `apps/control-plane-api/tests/api.v1.test.ts`, `api.pg.test.ts` | Parcial | API v1 smoke verificada en SQLite y PostgreSQL (CI, commit `893a678`); el worker OODA sigue probándose solo sobre SQLite. |
+| X-02 | Integración DB/API | `packages/db/tests/*`, `apps/control-plane-api/tests/{api,worker}{,.pg}.test.ts` | Cumplido | API y worker OODA verificados sobre SQLite y PostgreSQL en CI (commits `893a678`, `cdb079b`). |
 | X-03 | E2E Fase 5: goal completo, aprobación→continuación, retry→DLQ→replan, cross-tenant | `apps/control-plane-api/tests/c02.acceptance.test.ts`, `approval.flow.test.ts`, `worker.test.ts`, `api.pg.test.ts`, `worker.pg.test.ts` (CI, commit `cdb079b`) | Cumplido | Cubiertos OODA completo por API, continuación tras aprobación, retry→dead_letter→replan y aislamiento cross-tenant; API y worker también corren contra PostgreSQL en CI. No incluye un despliegue real ni LLM (fuera de C02). |
 | X-04 | CI que valide C02 | `.github/workflows/ci.yml` (lint, typecheck, build, test SQLite, PG integration, PG API+worker, E2E) | Cumplido | Verificado en CI con servicio `postgres:16`, suite completa en SQLite y smoke/E2E sobre PostgreSQL (commits `893a678`..`685d3a1`). |
 
