@@ -12,3 +12,4 @@ export * from "./use-cases/evaluate-task.ts";
 export * from "./use-cases/evaluate-goal.ts";
 export * from "./use-cases/request-approval.ts";
 export * from "./use-cases/replan-goal.ts";
+export * from "./ooda.ts";
