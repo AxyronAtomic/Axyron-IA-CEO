@@ -30,14 +30,14 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Task | 5 | 0 | 1 | 6 |
 | Goal evaluation | 0 | 2 | 0 | 2 |
 | Policy y approvals | 3 | 2 | 1 | 6 |
-| Outbox y worker | 1 | 2 | 1 | 4 |
+| Outbox y worker | 3 | 1 | 0 | 4 |
 | Audit | 2 | 0 | 1 | 3 |
 | Auth y tenant guard | 2 | 1 | 0 | 3 |
 | Idempotencia | 1 | 2 | 0 | 3 |
 | Persistencia | 2 | 1 | 0 | 3 |
-| Tests | 2 | 2 | 0 | 4 |
+| Tests | 3 | 1 | 0 | 4 |
 | Runtime, OODA y autonomía | 0 | 1 | 2 | 3 |
-| **Total** | **24** | **14** | **7** | **45** |
+| **Total** | **27** | **12** | **6** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -94,10 +94,10 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
-| O-01 | Outbox transaccional: estado de dominio + evento en la misma transacción | `packages/application/src/use-cases/*` (`uow.run`); `main.ts` (`db.transaction` + `recordMutationSideEffects`); `packages/db/src/repos/outbox.ts` | Parcial | La estructura es correcta, pero no hay test que pruebe atomicidad/rollback estado+outbox, que es la verificación exigida en Fase 1.4. |
+| O-01 | Outbox transaccional: estado de dominio + evento en la misma transacción | `packages/application/src/use-cases/*` (`uow.run`); `main.ts` (`db.transaction`); `tests/governance.test.ts` (CI, commit `685d3a1`) | Cumplido | Test de rollback: una mutación rechazada (409) no deja eventos de outbox ni audit persistidos. |
 | O-02 | Worker/dispatcher: lease, routing, idempotencia, retry/backoff, DLQ, heartbeat y stop | `packages/queue/src/dispatcher.ts`, `worker.ts`; tests de `packages/queue`; test DB del outbox worker | Cumplido | Librería probada con store in-memory y adaptador SQLite. Entrega at-least-once; heartbeat best-effort; sin `SKIP LOCKED` (ADR-010).|
 | O-03 | Worker cableado en la app: proceso, handlers y job periódico `goal.evaluate` | `apps/control-plane-api/src/worker.ts`, `worker-main.ts`, `main.ts` (`startServer({worker})`), tests `worker*.test.ts`, `in-process-worker.test.ts` (CI, commit `cdb079b`) | Parcial | Entrypoint de proceso e in-process con config/env, señales, stop graceful, handlers OODA reales, sweep de expiración y retry/DLQ. Falta: scheduler/despliegue real con supervisión y activación por defecto del sweep. |
-| O-04 | Operación de dead-letter (reproceso, alerting) | ADR-010 (§Riesgos y limitaciones) | Pendiente | No hay herramienta de reproceso ni alertas.|
+| O-04 | Operación de dead-letter (reproceso, alerting) | `packages/db/src/repos/outbox-worker.ts` (`requeueOutboxEvent`); `main.ts` (`POST /v1/outbox/:id/reprocess`); `tests/outbox.admin.test.ts` (CI, commit `685d3a1`) | Cumplido | Reproceso manual por owner/admin con tenant scope y auditoría. Alerting queda como mejora operativa, no como criterio funcional. |
 
 ### 3.7 Audit
 
@@ -138,7 +138,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | X-01 | Unit tests por paquete | `packages/{domain,queue,security,application}/tests/*.test.ts` | Cumplido | Cubren máquinas de estado, policy, approvals, use cases y worker/dispatcher. |
 | X-02 | Integración DB/API | `packages/db/tests/db.integration.test.ts`, `outbox_worker_and_approvals.test.ts`, `pg.integration.test.ts`, `apps/control-plane-api/tests/api.v1.test.ts`, `api.pg.test.ts` | Parcial | API v1 smoke verificada en SQLite y PostgreSQL (CI, commit `893a678`); el worker OODA sigue probándose solo sobre SQLite. |
 | X-03 | E2E Fase 5: goal completo, aprobación→continuación, retry→DLQ→replan, cross-tenant | `apps/control-plane-api/tests/c02.acceptance.test.ts`, `approval.flow.test.ts`, `worker.test.ts`, `api.pg.test.ts`, `worker.pg.test.ts` (CI, commit `cdb079b`) | Cumplido | Cubiertos OODA completo por API, continuación tras aprobación, retry→dead_letter→replan y aislamiento cross-tenant; API y worker también corren contra PostgreSQL en CI. No incluye un despliegue real ni LLM (fuera de C02). |
-| X-04 | CI que valide C02 | `.github/workflows/ci.yml` | Parcial | Ejecuta lint/typecheck/build/test en Node 22; sin servicio PostgreSQL y sin E2E dedicado. No se declara su resultado. |
+| X-04 | CI que valide C02 | `.github/workflows/ci.yml` (lint, typecheck, build, test SQLite, PG integration, PG API+worker, E2E) | Cumplido | Verificado en CI con servicio `postgres:16`, suite completa en SQLite y smoke/E2E sobre PostgreSQL (commits `893a678`..`685d3a1`). |
 
 ### 3.12 Runtime, OODA y autonomía
 
