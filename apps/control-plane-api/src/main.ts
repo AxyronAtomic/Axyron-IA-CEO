@@ -60,6 +60,7 @@ import {
   updatePlanStatus,
   updateTaskStatus,
   ph,
+  requeueOutboxEvent,
 } from "@axyron/db";
 import {
   AuthError,
@@ -1993,6 +1994,31 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             };
             await storeIdempotent(db, tenantId, auth.actorId, idem, 200, responseBody, "approval", approvalId);
             sendJson(res, 200, responseBody, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/outbox/:id/reprocess (requeue a dead-lettered event)
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/outbox/:id/reprocess") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            await requireRole(db, auth, tenantId, ["owner", "admin"], "outbox.reprocess");
+            const outboxId = m.params["id"]!;
+            const requeued = await requeueOutboxEvent(db, { tenantId, id: outboxId });
+            if (!requeued) {
+              throw new DomainError("NOT_FOUND", "Outbox event not found or not requeueable", 404);
+            }
+            await recordAuditOnly(db, {
+              tenantId, actor: auth, action: "reprocessed", targetType: "outbox_event", targetId: outboxId,
+              correlationId, requestId,
+              payload: { status: requeued.status, attempts: requeued.attempts },
+            });
+            sendJson(res, 200, {
+              ok: true,
+              data: { outbox_event: { id: requeued.id, status: requeued.status, attempts: requeued.attempts } },
+              requestId, correlationId,
+            }, baseHeaders);
             return;
           }
         }

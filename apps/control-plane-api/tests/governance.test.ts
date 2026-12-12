@@ -85,7 +85,13 @@ test("max_actions budget blocks extra tasks", async (t) => {
   assert.equal(extra.json.error.code, "BUDGET_EXCEEDED");
   assert.equal(extra.json.error.details.max_actions, 1);
 
-  // Initial plan over budget is rejected atomically.
+  // Initial plan over budget is rejected atomically (no goal/outbox side effects).
+  const countRows = async (table: "outbox_events" | "audit_events"): Promise<number> => {
+    const res = await server.db.query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`);
+    return Number(res.rows[0]?.n ?? 0);
+  };
+  const outboxBefore = await countRows("outbox_events");
+  const auditBefore = await countRows("audit_events");
   const over = await postJson(`${server.url}/v1/goals`, {
     ...baseGoal,
     title: "Over budget",
@@ -95,6 +101,8 @@ test("max_actions budget blocks extra tasks", async (t) => {
   });
   assert.equal(over.res.status, 409);
   assert.equal(over.json.error.code, "BUDGET_EXCEEDED");
+  assert.equal(await countRows("outbox_events"), outboxBefore, "rolled back mutation must not leave outbox events");
+  assert.equal(await countRows("audit_events"), auditBefore, "rolled back mutation must not leave audit events");
 });
 
 test("supervised autonomy requires an approved approval for replan", async (t) => {

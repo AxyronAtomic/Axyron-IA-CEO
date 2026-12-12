@@ -324,3 +324,25 @@ export function createDbOutboxWorkerStore(db: DbClient | (DbClient & Partial<Tra
     },
   };
 }
+
+/**
+ * Requeues a dead-lettered (or retry-exhausted failed) outbox event so the
+ * worker can process it again. Tenant scoped; returns null when the event does
+ * not exist in the tenant or is not in a requeueable state.
+ */
+export async function requeueOutboxEvent(
+  db: DbClient,
+  input: { tenantId: string; id: string; now?: Date },
+): Promise<OutboxWorkerRecord | null> {
+  const existing = await getOutboxWorkerEventById(db, input.id, input.tenantId);
+  if (!existing || (existing.status !== "dead_letter" && existing.status !== "failed")) return null;
+  const now = (input.now ?? new Date()).toISOString();
+  await db.query(
+    `UPDATE outbox_events
+     SET status = 'pending', attempts = 0, locked_at = NULL, locked_by = NULL,
+         last_error = NULL, processed_at = NULL, published_at = NULL, available_at = ${ph(db.kind, 1)}
+     WHERE tenant_id = ${ph(db.kind, 2)} AND id = ${ph(db.kind, 3)} AND status IN ('dead_letter','failed')`,
+    [now, input.tenantId, input.id],
+  );
+  return getOutboxWorkerEventById(db, input.id, input.tenantId);
+}
