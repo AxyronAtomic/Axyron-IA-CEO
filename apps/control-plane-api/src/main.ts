@@ -1991,6 +1991,17 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             throw new DomainError("VALIDATION_ERROR", "risk_level invalid", 400);
           }
           const riskLevel = riskRaw as "low" | "medium" | "high";
+          const expiresAtRaw = asOptionalString(o["expires_at"], "expires_at");
+          const expiresInMs = typeof o["expires_in_ms"] === "number" && Number.isInteger(o["expires_in_ms"]) && o["expires_in_ms"] > 0
+            ? (o["expires_in_ms"] as number)
+            : undefined;
+          if (expiresAtRaw !== undefined && expiresInMs !== undefined) {
+            throw new DomainError("VALIDATION_ERROR", "provide expires_at or expires_in_ms, not both", 400);
+          }
+          const expiresAt = expiresAtRaw ?? (expiresInMs !== undefined ? new Date(Date.now() + expiresInMs).toISOString() : undefined);
+          if (expiresAt !== undefined && new Date(expiresAt).getTime() <= Date.now()) {
+            throw new DomainError("VALIDATION_ERROR", "expires_at must be in the future", 400);
+          }
           const ports = createDbApplicationPorts(db, {
             tenantId, actorId: auth.actorId, actorType: auth.actorType,
             approvalAction: action, approvalRiskLevel: riskLevel,
@@ -2005,6 +2016,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               risk_level: riskLevel,
               ...(goalId !== undefined ? { goal_id: goalId } : {}),
               ...(taskId !== undefined ? { task_id: taskId } : {}),
+              ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
             },
           );
           const row = await getApprovalRequestById(db, tenantId, result.approval.approval_request_id);

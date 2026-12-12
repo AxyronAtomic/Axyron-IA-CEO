@@ -28,6 +28,8 @@ import {
 export const WORKER_POLL_INTERVAL_ENV = "AXYRON_WORKER_POLL_INTERVAL_MS";
 /** Default poll interval, matching the queue runtime default. */
 export const DEFAULT_WORKER_POLL_INTERVAL_MS = 1000;
+export const WORKER_SWEEP_INTERVAL_ENV = "AXYRON_WORKER_SWEEP_INTERVAL_MS";
+export const DEFAULT_WORKER_SWEEP_INTERVAL_MS = 60_000;
 
 export interface WorkerMainOverrides {
   /** Pre-opened DB. When provided it is not migrated nor closed by this module. */
@@ -60,6 +62,17 @@ export function resolvePollIntervalMs(env: NodeJS.ProcessEnv = process.env): num
   return value;
 }
 
+/** Reads `AXYRON_WORKER_SWEEP_INTERVAL_MS` (approval expiry sweep). */
+export function resolveSweepIntervalMs(env: NodeJS.ProcessEnv): number {
+  const raw = env[WORKER_SWEEP_INTERVAL_ENV];
+  if (raw === undefined || raw.trim() === "") return DEFAULT_WORKER_SWEEP_INTERVAL_MS;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`Invalid integer for ${WORKER_SWEEP_INTERVAL_ENV}: ${raw}`);
+  }
+  return value;
+}
+
 /** JSON-lines logger: exactly one object per event, one line each. */
 export function createStdoutWorkerLogger(): (entry: OutboxWorkerLogEntry) => void {
   return (entry) => {
@@ -86,6 +99,7 @@ export async function runWorkerMain(
   const config = loadConfig(env);
   // Validate before opening anything so a bad env fails fast and leaks nothing.
   const pollIntervalMs = resolvePollIntervalMs(env);
+  const sweepIntervalMs = resolveSweepIntervalMs(env);
   const logger = overrides.logger ?? createStdoutWorkerLogger();
 
   const ownsDb = overrides.db === undefined;
@@ -103,6 +117,7 @@ export async function runWorkerMain(
   const worker = await startOutboxWorker({
     db,
     pollIntervalMs,
+    sweepIntervalMs,
     logger,
     ...(overrides.sleep !== undefined ? { sleep: overrides.sleep } : {}),
     ...(signal !== undefined ? { signal } : {}),

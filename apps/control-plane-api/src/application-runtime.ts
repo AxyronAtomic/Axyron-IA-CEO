@@ -458,13 +458,23 @@ function approvalFromRow(row: ApprovalRequestRow): ApprovalRequest {
   };
 }
 
-function approvalPayloadHash(row: { tenantId: string; subjectType: string; subjectId: string; reason: string; requestedBy: string }): string {
+function approvalPayloadHash(row: {
+  tenantId: string;
+  subjectType: string;
+  subjectId: string;
+  actionType: string;
+  reason: string;
+  requestedBy: string;
+  expiresAt: string | null;
+}): string {
   return payloadHash({
     tenant_id: row.tenantId,
     subject_type: row.subjectType,
     subject_id: row.subjectId,
+    action_type: row.actionType,
     reason: row.reason,
     requested_by: row.requestedBy,
+    expires_at: row.expiresAt,
   });
 }
 
@@ -510,8 +520,10 @@ class DbApprovalRepository implements ApprovalRepositoryPort {
         tenantId: request.tenant_id,
         subjectType,
         subjectId,
+        actionType: this.action,
         reason: request.reason,
         requestedBy: request.requested_by,
+        expiresAt: request.expires_at ?? null,
       }),
       payload: {
         reason: request.reason,
@@ -522,6 +534,7 @@ class DbApprovalRepository implements ApprovalRepositoryPort {
       riskLevel: this.riskLevel,
       requestedBy: request.requested_by,
       status: request.status as ApprovalRequestStatus,
+      expiresAt: request.expires_at ?? null,
       createdAt: request.created_at,
     });
   }

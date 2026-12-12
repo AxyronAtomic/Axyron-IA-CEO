@@ -88,6 +88,8 @@ export interface ApprovalRequest {
   decision_reason?: string;
   created_at: string;
   updated_at: string;
+  /** Optional expiry; approval decisions are rejected after it. */
+  expires_at?: string;
 }
 
 export interface CriterionEvaluationResult {

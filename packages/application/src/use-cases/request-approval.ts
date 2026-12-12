@@ -33,6 +33,8 @@ export interface RequestApprovalInput extends RequestApprovalCommand {
   action: string;
   /** Risk level used for policy evaluation; defaults to "medium" when omitted. */
   risk_level?: "low" | "medium" | "high";
+  /** Optional ISO expiry for the approval request. */
+  expires_at?: string;
 }
 
 export interface RequestApprovalResult {
@@ -52,6 +54,11 @@ export async function requestApproval(
   const riskLevel = input.risk_level ?? "medium";
   if (!["low", "medium", "high"].includes(riskLevel)) {
     throw new DomainError("VALIDATION_ERROR", "risk_level is invalid", 400);
+  }
+  if (input.expires_at !== undefined) {
+    if (typeof input.expires_at !== "string" || Number.isNaN(new Date(input.expires_at).getTime())) {
+      throw new DomainError("VALIDATION_ERROR", "expires_at must be a valid ISO date", 400);
+    }
   }
 
   const now = deps.clock.nowIso();
@@ -99,6 +106,7 @@ export async function requestApproval(
       updated_at: now,
       ...(input.goal_id !== undefined ? { goal_id: input.goal_id } : {}),
       ...(input.task_id !== undefined ? { task_id: input.task_id } : {}),
+      ...(input.expires_at !== undefined ? { expires_at: input.expires_at } : {}),
     };
 
     const event = buildOutboxEventForType({
