@@ -29,15 +29,15 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Plan | 2 | 0 | 1 | 3 |
 | Task | 5 | 0 | 1 | 6 |
 | Goal evaluation | 0 | 2 | 0 | 2 |
-| Policy y approvals | 2 | 2 | 2 | 6 |
+| Policy y approvals | 3 | 2 | 1 | 6 |
 | Outbox y worker | 1 | 2 | 1 | 4 |
 | Audit | 2 | 0 | 1 | 3 |
-| Auth y tenant guard | 2 | 0 | 1 | 3 |
+| Auth y tenant guard | 2 | 1 | 0 | 3 |
 | Idempotencia | 1 | 2 | 0 | 3 |
 | Persistencia | 2 | 1 | 0 | 3 |
 | Tests | 2 | 2 | 0 | 4 |
-| Runtime, OODA y autonomía | 0 | 0 | 3 | 3 |
-| **Total** | **23** | **12** | **10** | **45** |
+| Runtime, OODA y autonomía | 0 | 1 | 2 | 3 |
+| **Total** | **24** | **14** | **7** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -51,7 +51,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | G-02 | Ciclo de vida ejecutable por API: `draft→planned→in_progress→evaluating→completed/failed/blocked` y `pending_approval` | `apps/control-plane-api/src/main.ts` (`POST /v1/goals/:id/transition`); `apps/control-plane-api/tests/lifecycle.test.ts` | Cumplido | El endpoint genérico de transición valida con la máquina de estados (400 status desconocido, 409 transición inválida, no-op mismo estado) y cubre `planned→in_progress→evaluating`, `pending_approval`, `cancel`, `rejected`, etc. Verificado en CI (commit `c889571`). |
 | G-03 | Replanning: `failed/blocked/evaluating → replanning → planned` con plan nuevo | `packages/application/src/use-cases/replan-goal.ts`; tests `packages/application/tests/use-cases.test.ts` (replan) y `apps/control-plane-api/tests/api.v1.test.ts` ("application replan") | Cumplido | El límite de replans no se aplica (ver G-05). |
 | G-04 | `goal.completed_at` solo en cierre validado | `packages/domain/src/entities.ts`; `packages/application/src/use-cases/evaluate-goal.ts`; `apps/control-plane-api/src/application-runtime.ts`; `apps/control-plane-api/tests/c02.acceptance.test.ts` | Cumplido | `evaluateGoal` marca `completed` solo tras validar criterios y tasks, y setea `completed_at` (persistido por el adapter). Verificado en CI (commit `bafb1c7`). |
-| G-05 | Límites de goal: `max_replans`, `autonomy_level`, presupuesto | `apps/control-plane-api/src/main.ts` (replan aplica `max_replans`); `packages/config` | Parcial | `max_replans` se aplica en el endpoint de replan (409 `MAX_REPLANS_EXCEEDED`); `autonomy_level` y presupuesto aún solo se almacenan. |
+| G-05 | Límites de goal: `max_replans`, `autonomy_level`, presupuesto | `apps/control-plane-api/src/main.ts`; `packages/config`; `apps/control-plane-api/tests/{lifecycle,governance}.test.ts` (CI, commit `28b3252`) | Parcial | `max_replans` (409 `MAX_REPLANS_EXCEEDED`), `autonomy_level` (approval requerida en replan para `supervised`/`semi_autonomous`) y `max_actions` (409 `BUDGET_EXCEEDED`) aplicados; el presupuesto monetario (`budget_max_usd`) solo se almacena (C02 no tiene modelo de costes). |
 
 ### 3.2 Plan
 
@@ -88,7 +88,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | A-03 | Approval request/decision con payload-hash binding | `main.ts` (`/v1/approvals`, `/v1/approvals/:id/decision`); `packages/security/src/approvals.ts`; tests API y `c02.acceptance.test.ts` | Parcial | El mismatch de hash ⇒ 409 y approve/reject funcionan. Pero el hash persistido cubre tenant+subject+reason+requested_by (`application-runtime.ts`) y no `action_type` ni expiración, a diferencia de §10.3 del diseño. |
 | A-04 | Tenant scope en approvals | repo `approvals.ts`; test API cross-tenant (403); test DB de approvals | Cumplido | Lecturas y escrituras filtran `tenant_id`; la decisión cross-tenant se rechaza en el guard.|
 | A-05 | Expiración de aprobaciones | `expireApprovalRequest` (`security/approvals.ts`); `expireApprovals` + handler `axyron.approval.expiry_sweep.v1` (`apps/control-plane-api/src/worker.ts`); tests `worker.test.ts` | Parcial | Lógica y job de worker implementados y probados; el sweep periódico está desactivado por defecto (`sweepIntervalMs`) y la API aún no fija `expires_at` al crear la solicitud. |
-| A-06 | Actor autorizado (owner/admin) para decidir | `main.ts` (endpoint de decisión) | Pendiente | Solo se valida tenant; no se consulta rol ni membership. `ensureTenant` crea membership `owner` pero no se usa para AuthZ. |
+| A-06 | Actor autorizado (owner/admin) para decidir | `main.ts` (`requireRole` en la decisión); `tests/rbac.test.ts` (CI, commit `28b3252`) | Cumplido | La decisión de approval exige rol `owner`/`admin` desde membership activa (403 para operator/viewer). |
 
 ### 3.6 Outbox y worker
 
@@ -113,7 +113,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 |---|---|---|---|---|
 | S-01 | Auth local-owner (bearer) | `packages/security/src/index.ts` (`LocalOwnerIdentityProvider`); test de security; test API 401 | Cumplido | Token único inyectado por configuración; sin proveedor externo. |
 | S-02 | Tenant guard: header requerido, mismatch 403, sin fuga cross-tenant | `assertTenantAccess`; tests API de aislamiento y de endpoints application | Cumplido | Header/query mismatch y cross-tenant ⇒ 403 antes del lookup. |
-| S-03 | Login/sesión emitida y RBAC por rol | `main.ts`; `memberships` en el esquema | Pendiente | No hay endpoint de login ni emisión de sesión (el token es estático) y los roles no se consultan para autorizar. |
+| S-03 | Login/sesión emitida y RBAC por rol | `main.ts` (`resolveMembershipRole`, `requireRole`); `memberships`; `tests/rbac.test.ts` (CI, commit `28b3252`) | Parcial | RBAC por rol activo implementado (lectura para todos, mutaciones operator+, decisiones/replan owner/admin, agent_service limitado). Falta login/emisión de sesión real: el token local-owner es estático. |
 
 ### 3.9 Idempotencia
 
@@ -145,7 +145,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
 | R-01 | OODA coordinator (observe/orient/decide/act) en ejecución | `packages/application`, `apps/control-plane-api` | Pendiente | No existe módulo OODA ni job periódico `goal.evaluate`; el "ciclo" actual son endpoints manuales.|
-| R-02 | Autonomía real: dispatch automático, política, presupuesto y approvals en el flujo | — | Pendiente | Requiere worker cableado, policy gate, límites y scheduler (depende de O-03, A-02, G-05).|
+| R-02 | Autonomía real: dispatch automático, política, presupuesto y approvals en el flujo | `worker.ts`/`main.ts` (worker in-process), `main.ts` (límites/autonomy/approvals); CI commit `28b3252` | Parcial | Hay dispatch automático configurable, presupuesto `max_actions`, autonomy gating y approvals con continuación; falta policy completa en todos los flujos y un scheduler desplegado con supervisión. |
 | R-03 | LLM / ModelGateway | `packages/contracts/src/index.ts` (stub) | Pendiente | **Fuera de alcance C02** por diseño (§3 y ADR-009 §12): se define la interfaz y se integra en C14+. No hay `ModelGateway` ni proveedor.|
 
 ## 4. Contraste con la Definición de Done (diseño §13)
