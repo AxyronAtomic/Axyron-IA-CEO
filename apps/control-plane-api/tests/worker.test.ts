@@ -26,6 +26,7 @@ import {
   enqueueOutboxEvent,
   getApprovalRequestById,
   getGoalById,
+  getWorker,
   insertApprovalRequest,
   listApprovalDecisionsByRequest,
   listDecisionsByTenant,
@@ -311,6 +312,7 @@ test("task.evaluated with a non-terminal to_status is acknowledged without evalu
 
 test("events without a handler are retried and eventually dead-lettered", async (t) => {
   const server = await boot(t);
+  await createTenant(server.db, { id: TENANT, name: "Outbox worker test tenant" });
   const worker = await startTestWorker(t, server);
 
   await enqueueEvent(server, {
@@ -473,4 +475,19 @@ test("periodic OODA tick evaluates active goals", async (t) => {
     "OODA tick must log the evaluated decision",
   );
   await worker.stop();
+});
+
+
+test("worker registers in the registry, heartbeats on the sweep and marks stopped", async (t) => {
+  const server = await boot(t);
+  await createTenant(server.db, { id: TENANT, name: "Outbox worker test tenant" });
+  const worker = await startTestWorker(t, server, { sweepIntervalMs: 1000, workerId: "worker_registry_test" });
+
+  assert.equal((await getWorker(server.db, TENANT, "worker_registry_test"))?.status, "healthy");
+
+  await worker.dispatchOnce();
+  assert.equal((await getWorker(server.db, TENANT, "worker_registry_test"))?.status, "healthy");
+
+  await worker.stop();
+  assert.equal((await getWorker(server.db, TENANT, "worker_registry_test"))?.status, "stopped");
 });

@@ -42,10 +42,10 @@ test("pg integration", { skip: PG_URL ? false : "AXYRON_TEST_PG_URL not set" }, 
 
   assert.deepEqual(
     getPgMigrations().map((m) => m.id),
-    ["001_init", "002_idempotency", "003_outbox_worker"],
+    ["001_init", "002_idempotency", "003_outbox_worker", "004_worker_registry"],
   );
   const migrationResult = await migrateDb(db);
-  assert.deepEqual(migrationResult.applied, ["001_init", "002_idempotency", "003_outbox_worker"]);
+  assert.deepEqual(migrationResult.applied, ["001_init", "002_idempotency", "003_outbox_worker", "004_worker_registry"]);
   assert.deepEqual(migrationResult.alreadyApplied, []);
 
   // Second run is a no-op (schema_migrations bookkeeping works on PG).

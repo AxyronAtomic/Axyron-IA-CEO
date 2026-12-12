@@ -32,7 +32,17 @@ import {
   type OutboxStore,
   type WorkerRuntimeOptions,
 } from "@axyron/queue";
-import { createDbOutboxWorkerStore, insertDecision, listApprovalRequests, listGoalsByTenant, type AnyDb } from "@axyron/db";
+import {
+  createDbOutboxWorkerStore,
+  heartbeatWorker,
+  insertDecision,
+  listApprovalRequests,
+  listGoalsByTenant,
+  markStaleWorkers,
+  registerWorker,
+  setWorkerStatus,
+  type AnyDb,
+} from "@axyron/db";
 
 import { createDbApplicationPorts, createDbApprovalStore } from "./application-runtime.ts";
 
@@ -454,6 +464,19 @@ export async function startOutboxWorker(options: OutboxWorkerOptions): Promise<S
     ...(options.logger !== undefined ? { logger: options.logger } : {}),
   });
 
+  const registry = options.tenantId !== undefined
+    ? { tenantId: options.tenantId, workerId }
+    : undefined;
+  if (registry) {
+    await registerWorker(options.db, {
+      id: newId("wreg"),
+      tenantId: registry.tenantId,
+      workerId,
+      metadata: { service: "control-plane-worker" },
+      now: now().toISOString(),
+    });
+  }
+
   const sweepIntervalMs = options.sweepIntervalMs;
   const sweep =
     sweepIntervalMs !== undefined && sweepIntervalMs > 0
@@ -480,6 +503,19 @@ export async function startOutboxWorker(options: OutboxWorkerOptions): Promise<S
               outcome: "failed",
               detail: err instanceof Error ? err.message : String(err),
             });
+          }
+          if (registry) {
+            try {
+              await heartbeatWorker(options.db, { tenantId: registry.tenantId, workerId, now: now().toISOString() });
+              await markStaleWorkers(options.db, { staleAfterMs: 5 * 60_000, now: now() });
+            } catch (err) {
+              options.logger?.({
+                event_type: "axyron.worker.registry.v1",
+                event_id: workerId,
+                outcome: "failed",
+                detail: err instanceof Error ? err.message : String(err),
+              });
+            }
           }
         }
       : undefined;
@@ -569,6 +605,24 @@ export async function startOutboxWorker(options: OutboxWorkerOptions): Promise<S
     stop: async (): Promise<void> => {
       signal?.removeEventListener("abort", onAbort);
       await runtime.stop();
+      if (registry) {
+        // Best effort: the DB may already be closed by the owner during shutdown.
+        try {
+          await setWorkerStatus(options.db, {
+            tenantId: registry.tenantId,
+            workerId,
+            status: "stopped",
+            now: now().toISOString(),
+          });
+        } catch (err) {
+          options.logger?.({
+            event_type: "axyron.worker.registry.v1",
+            event_id: workerId,
+            outcome: "failed",
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
     },
     dispatchOnce: (): Promise<DispatchResult> => runtime.dispatchOnce(),
   };
