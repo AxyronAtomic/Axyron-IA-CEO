@@ -163,6 +163,15 @@ export async function getTaskById(db: DbClient, tenantId: string, taskId: string
   return row ? map(row) : null;
 }
 
+export async function getTaskByIdempotencyKey(db: DbClient, tenantId: string, idempotencyKey: string): Promise<TaskRow | null> {
+  const res = await db.query<TaskDbRow>(
+    `SELECT * FROM tasks WHERE tenant_id = ${ph(db.kind, 1)} AND idempotency_key = ${ph(db.kind, 2)} LIMIT 1`,
+    [tenantId, idempotencyKey],
+  );
+  const row = res.rows[0];
+  return row ? map(row) : null;
+}
+
 export async function listTasksByTenant(db: DbClient, tenantId: string): Promise<TaskRow[]> {
   const res = await db.query<TaskDbRow>(
     `SELECT * FROM tasks WHERE tenant_id = ${ph(db.kind, 1)} ORDER BY created_at DESC`,

@@ -7,6 +7,7 @@ import {
   assertGoalTransition,
   assertPlanTransition,
   assertTaskTransition,
+  canTransitionTask,
   assertTenantId,
   newId,
   nowIso,
@@ -39,6 +40,10 @@ import {
   getNextPlanVersion,
   getPlanById,
   getTaskById,
+  getTaskByIdempotencyKey,
+  recordTaskAttempt,
+  setTaskLease,
+  releaseTaskLease,
   getTenantById,
   insertAuditEvent,
   insertDecision,
@@ -1431,6 +1436,13 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
             if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
             const input = parseTaskCreateBody(body);
+            if (input.idempotencyKey) {
+              const existing = await getTaskByIdempotencyKey(db, tenantId, input.idempotencyKey);
+              if (existing) {
+                sendJson(res, 200, { ok: true, data: { task: taskSummary(existing) }, requestId, correlationId }, baseHeaders);
+                return;
+              }
+            }
 
             const result = await db.transaction(async (tx) => {
               const plan = await getPlanById(tx, tenantId, planId);
@@ -1483,6 +1495,13 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
             if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
             const input = parseTaskCreateBody(body);
+            if (input.idempotencyKey) {
+              const existing = await getTaskByIdempotencyKey(db, tenantId, input.idempotencyKey);
+              if (existing) {
+                sendJson(res, 200, { ok: true, data: { task: taskSummary(existing) }, requestId, correlationId }, baseHeaders);
+                return;
+              }
+            }
 
             const result = await db.transaction(async (tx) => {
               const goal = await getGoalById(tx, tenantId, goalId);
@@ -2095,6 +2114,137 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
           }
         }
 
+        // --- POST /v1/tasks/:id/lease (worker acquires the task)
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/tasks/:id/lease") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const taskId = m.params["id"]!;
+            const o = asObject(await readJsonBody(req));
+            const workerId = asString(o["worker_id"], "worker_id");
+            const leaseMs = typeof o["lease_ms"] === "number" && Number.isInteger(o["lease_ms"]) && o["lease_ms"] > 0 ? (o["lease_ms"] as number) : 60_000;
+            const result = await db.transaction(async (tx) => {
+              const task = await getTaskById(tx, tenantId, taskId);
+              if (!task) throw new DomainError("NOT_FOUND", "Task not found", 404);
+              if (task.status !== "queued") {
+                throw new DomainError("INVALID_STATE_TRANSITION", `Task must be queued to lease (got ${task.status})`, 409);
+              }
+              const now = nowIso();
+              const leaseId = newId("lease");
+              const leaseExpiresAt = new Date(Date.parse(now) + leaseMs).toISOString();
+              const leased = await setTaskLease(tx, {
+                tenantId, taskId, workerId, leaseId,
+                leaseExpiresAt,
+                fromStatus: "queued", toStatus: "leased", updatedAt: now,
+              });
+              if (!leased) throw new DomainError("CONFLICT", "Task lease lost", 409);
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "leased", targetType: "task", targetId: taskId,
+                correlationId, requestId, payload: { worker_id: workerId, attempt_no: task.attempt_count + 1, lease_id: leaseId },
+                subjectType: "task", subjectId: taskId,
+              });
+              const fresh = await getTaskById(tx, tenantId, taskId);
+              return { task: fresh ?? task, lease: { lease_id: leaseId, expires_at: leaseExpiresAt } };
+            });
+            sendJson(res, 200, { ok: true, data: { task: taskSummary(result.task), lease: result.lease }, requestId, correlationId }, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/tasks/:id/report (worker reports the attempt outcome)
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/tasks/:id/report") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const taskId = m.params["id"]!;
+            const o = asObject(await readJsonBody(req));
+            const reportStatus = asString(o["status"], "status");
+            if (!["succeeded", "failed", "cancelled", "timed_out"].includes(reportStatus)) {
+              throw new DomainError("VALIDATION_ERROR", "status must be succeeded|failed|cancelled|timed_out", 400);
+            }
+            const output = o["output"] && typeof o["output"] === "object" && !Array.isArray(o["output"]) ? (o["output"] as Record<string, unknown>) : undefined;
+            const errorCode = asOptionalString(o["error_code"], "error_code");
+            const errorText = asOptionalString(o["error_text"], "error_text");
+            const result = await db.transaction(async (tx) => {
+              const task = await getTaskById(tx, tenantId, taskId);
+              if (!task) throw new DomainError("NOT_FOUND", "Task not found", 404);
+              const attemptNo = task.attempt_count + 1;
+              const attempt = await recordTaskAttempt(tx, {
+                id: newId("attempt"), tenantId, taskId, attemptNo,
+                ...(task.assigned_worker_id !== null ? { workerId: task.assigned_worker_id } : {}),
+                status: reportStatus as "succeeded" | "failed" | "cancelled" | "timed_out",
+                ...(output !== undefined ? { outputSnapshot: output } : {}),
+                ...(errorCode !== undefined ? { errorCode } : {}),
+                ...(errorText !== undefined ? { errorText } : {}),
+                startedAt: task.updated_at,
+              });
+              const nextTaskStatus: TaskStatus = reportStatus === "succeeded" ? "succeeded" : reportStatus === "cancelled" ? "cancelled" : "failed";
+              await transitionTaskBySteps(tx, tenantId, taskId, task.status as TaskStatus, nextTaskStatus);
+              await releaseTaskLease(tx, { tenantId, taskId, status: nextTaskStatus, attemptCount: attemptNo });
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "reported", targetType: "task", targetId: taskId,
+                correlationId, requestId,
+                payload: { attempt_no: attemptNo, report_status: reportStatus, exhausted: attemptNo >= task.max_attempts },
+                subjectType: "task", subjectId: taskId,
+              });
+              const fresh = await getTaskById(tx, tenantId, taskId);
+              return { task: fresh ?? task, attempt };
+            });
+            sendJson(res, 200, { ok: true, data: { task: taskSummary(result.task), attempt: result.attempt }, requestId, correlationId }, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/tasks/:id/retry
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/tasks/:id/retry") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const taskId = m.params["id"]!;
+            const task = await getTaskById(db, tenantId, taskId);
+            if (!task) throw new DomainError("NOT_FOUND", "Task not found", 404);
+            if (task.status !== "failed") throw new DomainError("INVALID_STATE_TRANSITION", `Task must be failed to retry (got ${task.status})`, 409);
+            if (task.attempt_count >= task.max_attempts) {
+              throw new DomainError("MAX_ATTEMPTS_EXCEEDED", `Task reached max_attempts (${task.max_attempts})`, 409, { max_attempts: task.max_attempts, attempt_count: task.attempt_count });
+            }
+            const updated = await updateTaskStatus(db, tenantId, taskId, "ready");
+            await db.transaction(async (tx) => {
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "retried", targetType: "task", targetId: taskId,
+                correlationId, requestId, payload: { attempt_count: task.attempt_count },
+                subjectType: "task", subjectId: taskId,
+              });
+            });
+            sendJson(res, 200, { ok: true, data: { task: updated ? taskSummary(updated) : null }, requestId, correlationId }, baseHeaders);
+            return;
+          }
+        }
+
+        // --- POST /v1/tasks/:id/cancel
+        {
+          const m = method === "POST" ? matchPath(pathname, "/v1/tasks/:id/cancel") : null;
+          if (m) {
+            const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
+            const taskId = m.params["id"]!;
+            const task = await getTaskById(db, tenantId, taskId);
+            if (!task) throw new DomainError("NOT_FOUND", "Task not found", 404);
+            if (!canTransitionTask(task.status as TaskStatus, "cancelled")) {
+              throw new DomainError("INVALID_STATE_TRANSITION", `Task cannot be cancelled from ${task.status}`, 409);
+            }
+            await releaseTaskLease(db, { tenantId, taskId, status: "cancelled", attemptCount: task.attempt_count });
+            await db.transaction(async (tx) => {
+              await recordMutationSideEffects(tx, {
+                tenantId, actor: auth, action: "cancelled", targetType: "task", targetId: taskId,
+                correlationId, requestId, payload: { from_status: task.status },
+                subjectType: "task", subjectId: taskId,
+              });
+            });
+            const fresh = await getTaskById(db, tenantId, taskId);
+            sendJson(res, 200, { ok: true, data: { task: fresh ? taskSummary(fresh) : null }, requestId, correlationId }, baseHeaders);
+            return;
+          }
+        }
+
         // --- POST /v1/outbox/:id/reprocess (requeue a dead-lettered event)
         {
           const m = method === "POST" ? matchPath(pathname, "/v1/outbox/:id/reprocess") : null;
@@ -2102,6 +2252,9 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             const { auth, tenantId } = await requireAuthAndTenant(req, identityProvider);
             await requireRole(db, auth, tenantId, ["owner", "admin"], "outbox.reprocess");
             const outboxId = m.params["id"]!;
+            const idem = getIdempotencyContext(req, `POST /v1/outbox/${outboxId}/reprocess`, {});
+            const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
+            if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
             const requeued = await requeueOutboxEvent(db, { tenantId, id: outboxId });
             if (!requeued) {
               throw new DomainError("NOT_FOUND", "Outbox event not found or not requeueable", 404);
@@ -2111,11 +2264,13 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               correlationId, requestId,
               payload: { status: requeued.status, attempts: requeued.attempts },
             });
-            sendJson(res, 200, {
+            const reprocessBody = {
               ok: true,
               data: { outbox_event: { id: requeued.id, status: requeued.status, attempts: requeued.attempts } },
               requestId, correlationId,
-            }, baseHeaders);
+            };
+            await storeIdempotent(db, tenantId, auth.actorId, idem, 200, reprocessBody, "outbox_event", outboxId);
+            sendJson(res, 200, reprocessBody, baseHeaders);
             return;
           }
         }
