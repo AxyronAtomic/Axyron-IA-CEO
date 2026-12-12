@@ -26,18 +26,18 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Área | Cumplido | Parcial | Pendiente | Total |
 |---|---:|---:|---:|---:|
 | Goal lifecycle | 4 | 1 | 0 | 5 |
-| Plan | 2 | 0 | 1 | 3 |
+| Plan | 3 | 0 | 0 | 3 |
 | Task | 6 | 0 | 0 | 6 |
 | Goal evaluation | 0 | 2 | 0 | 2 |
-| Policy y approvals | 3 | 2 | 1 | 6 |
+| Policy y approvals | 4 | 2 | 0 | 6 |
 | Outbox y worker | 3 | 1 | 0 | 4 |
-| Audit | 2 | 0 | 1 | 3 |
+| Audit | 3 | 0 | 0 | 3 |
 | Auth y tenant guard | 2 | 1 | 0 | 3 |
 | Idempotencia | 3 | 0 | 0 | 3 |
 | Persistencia | 2 | 1 | 0 | 3 |
 | Tests | 3 | 1 | 0 | 4 |
 | Runtime, OODA y autonomía | 1 | 1 | 1 | 3 |
-| **Total** | **31** | **10** | **4** | **45** |
+| **Total** | **34** | **10** | **1** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -59,7 +59,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 |---|---|---|---|---|
 | P-01 | Plan versionado e inmutable por versión | `packages/db/src/migrations/pg/001_init.sql` (`UNIQUE (tenant_id, goal_id, version)`); `main.ts` (supersede de plan previo) | Cumplido | La versión siguiente se calcula con `getNextPlanVersion`; cada cambio de plan crea fila nueva. |
 | P-02 | Supersede en replan | `replan-goal.ts`; test aplicación (replan supersede) y test API ("application replan"); `c02.acceptance.test.ts` (replan) | Cumplido | Plan `active`/`draft` anterior pasa a `superseded`/`cancelled` y se activa `version+1`. |
-| P-03 | Ciclo de vida de plan `completed`/`failed` ligado al goal | `state-machines.ts` (`PLAN_TRANSITIONS`) | Pendiente | Ningún flujo mueve el plan a `completed`/`failed` al cerrarse o fallar el goal. |
+| P-03 | Ciclo de vida de plan `completed`/`failed` ligado al goal | `state-machines.ts`; `packages/application/src/use-cases/evaluate-goal.ts`; `tests/c02.acceptance.test.ts` (CI, commit `95f2e0d`) | Cumplido | Al completar el goal el plan activo pasa a `completed`; al fallar, a `failed` (transiciones validadas). |
 
 ### 3.3 Task
 
@@ -84,7 +84,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
 | A-01 | Policy engine determinista | `packages/security/src/policy.ts`; `packages/security/tests/security.test.ts` (reglas de policy) | Cumplido | Deny sin auth y cross-tenant, `require_approval` para alto impacto y default seguro. Las categorías del mandato están cubiertas por tests. |
-| A-02 | Policy gate en creación/dispatch de tareas y `POST /v1/policies/evaluate` | `main.ts`; `application-runtime.ts` (`DbPolicy`) | Pendiente | La policy solo se consulta en `requestApproval`; no hay endpoint de evaluación ni gate en creación/dispatch de tareas. |
+| A-02 | Policy gate en creación/dispatch de tareas y `POST /v1/policies/evaluate` | `main.ts` (`assertPolicyAllows`, `/v1/policies/evaluate`); `application-runtime.ts` (`DbPolicy`); `tests/governance.test.ts` (CI, commit `95f2e0d`) | Cumplido | Crear task evalúa policy: deny ⇒ 403, require_approval ⇒ approval aprobado o 409; endpoint dry-run con cross-tenant ⇒ deny. |
 | A-03 | Approval request/decision con payload-hash binding | `main.ts` (`/v1/approvals`, `/v1/approvals/:id/decision`); `packages/security/src/approvals.ts`; tests API y `c02.acceptance.test.ts` | Parcial | El mismatch de hash ⇒ 409 y approve/reject funcionan. Pero el hash persistido cubre tenant+subject+reason+requested_by (`application-runtime.ts`) y no `action_type` ni expiración, a diferencia de §10.3 del diseño. |
 | A-04 | Tenant scope en approvals | repo `approvals.ts`; test API cross-tenant (403); test DB de approvals | Cumplido | Lecturas y escrituras filtran `tenant_id`; la decisión cross-tenant se rechaza en el guard.|
 | A-05 | Expiración de aprobaciones | `expireApprovalRequest` (`security/approvals.ts`); `expireApprovals` + handler `axyron.approval.expiry_sweep.v1` (`apps/control-plane-api/src/worker.ts`); tests `worker.test.ts` | Parcial | Lógica y job de worker implementados y probados; el sweep periódico está desactivado por defecto (`sweepIntervalMs`) y la API aún no fija `expires_at` al crear la solicitud. |
@@ -105,7 +105,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 |---|---|---|---|---|
 | U-01 | Audit append-only | migraciones `001_init` (triggers PG/SQLite); test DB; test API | Cumplido | `UPDATE`/`DELETE` rechazados por trigger. |
 | U-02 | Tenant scoping de audit | `listAuditEventsByTenant`; `GET /v1/audit`; test API | Cumplido | Guard de tenant en lectura y eventos escritos con tenant. Nota: `authorization` se escribe siempre `allow`; no se auditan denegaciones de policy. |
-| U-03 | Hash chain de audit | columnas `prev_hash`/`event_hash` en `audit_events` | Pendiente | Las columnas existen pero nunca se rellenan. El diseño lo marca opcional para MVP. |
+| U-03 | Hash chain de audit | `packages/db/src/repos/audit.ts`; `tests/audit_chain.test.ts` (CI, commit `95f2e0d`) | Cumplido | `prev_hash`/`event_hash` calculados por tenant (sha256 del evento canónico encadenado); test de eslabonamiento y cadena separada por tenant. |
 
 ### 3.8 Auth y tenant guard
 
