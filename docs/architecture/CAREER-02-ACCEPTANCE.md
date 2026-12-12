@@ -27,17 +27,17 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 |---|---:|---:|---:|---:|
 | Goal lifecycle | 4 | 1 | 0 | 5 |
 | Plan | 2 | 0 | 1 | 3 |
-| Task | 5 | 0 | 1 | 6 |
+| Task | 6 | 0 | 0 | 6 |
 | Goal evaluation | 0 | 2 | 0 | 2 |
 | Policy y approvals | 3 | 2 | 1 | 6 |
 | Outbox y worker | 3 | 1 | 0 | 4 |
 | Audit | 2 | 0 | 1 | 3 |
 | Auth y tenant guard | 2 | 1 | 0 | 3 |
-| Idempotencia | 1 | 2 | 0 | 3 |
+| Idempotencia | 3 | 0 | 0 | 3 |
 | Persistencia | 2 | 1 | 0 | 3 |
 | Tests | 3 | 1 | 0 | 4 |
-| Runtime, OODA y autonomía | 0 | 1 | 2 | 3 |
-| **Total** | **27** | **12** | **6** | **45** |
+| Runtime, OODA y autonomía | 1 | 1 | 1 | 3 |
+| **Total** | **31** | **10** | **4** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -69,7 +69,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | T-02 | Evidencias por tarea (append-only, tenant-scoped) | `POST /v1/tasks/:id/evidence` (`main.ts`); repo `packages/db/src/repos/evidence.ts`; test API happy path | Cumplido | `content_hash` es opcional: si falta se calcula con `payloadHash({kind, uri_ref, task_id})`. No hay `ArtifactStore`: se guarda solo la referencia. |
 | T-03 | Evaluación sin evidencia ⇒ 409 | `main.ts` (`EVIDENCE_REQUIRED`); `evaluate-task.ts`; tests API (legacy y application); `c02.acceptance.test.ts` | Cumplido | Código de error `EVIDENCE_REQUIRED`, HTTP 409. |
 | T-04 | Transición inválida ⇒ 409 | `main.ts` (`pathForTask`); `evaluate-task.ts`; test API ("invalid task transition") | Cumplido | Código `INVALID_STATE_TRANSITION`, HTTP 409. |
-| T-05 | Ciclo de ejecución de tarea: report/retry/cancel, leases e intentos | `packages/db/src/migrations/*/001_init.sql` (`task_attempts`); `main.ts` | Pendiente | No hay endpoints `/report`, `/retry` ni `/cancel`; ningún código escribe `task_attempts`; no hay dispatch/lease de tareas (solo outbox). |
+| T-05 | Ciclo de ejecución de tarea: report/retry/cancel, leases e intentos | `packages/db/src/repos/task-attempts.ts`; `main.ts` (`/v1/tasks/:id/{lease,report,retry,cancel}`); `tests/task-execution.test.ts` (CI, commit `16cb9a0`) | Cumplido | Lease atómico desde `queued`, intento append-only al reportar, transición por máquina de estados, retry con `409 MAX_ATTEMPTS_EXCEEDED` y cancelación terminal. |
 | T-06 | Evaluación determinista por criterios de tarea vía API | `apps/control-plane-api/src/main.ts` (task create con `success_criteria`, `POST /v1/tasks/:id/transition`, `POST /v1/tasks/:id/evaluate/application`); `apps/control-plane-api/tests/c02.acceptance.test.ts` (CI, commit `20992b4`) | Cumplido | Los criterios se declaran al crear la task, el estado se mueve por la máquina (`pending→ready→queued→leased→running`) y la evaluación de aplicación los evalúa de verdad (sin evidencia ⇒ 409 `EVIDENCE_REQUIRED`). |
 
 ### 3.4 Goal evaluation
@@ -119,8 +119,8 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
-| I-01 | Idempotencia de mutaciones HTTP: replay y 409 con payload distinto | `main.ts` (helpers de idempotencia); test API | Parcial | Aplicada a las rutas de mutación, pero solo hay test para `POST /v1/goals`. El registro idempotente se guarda después del commit de la mutación, por lo que un fallo entre ambos puede duplicar efectos en un reintento. |
-| I-02 | Idempotencia de tareas por `idempotency_key` | `UNIQUE (tenant_id, idempotency_key)` en `tasks`; creación de tasks en `main.ts` | Parcial | La restricción DB existe; no hay test de re-dispatch con la misma clave ni flujo de dispatch que lo ejercite. |
+| I-01 | Idempotencia de mutaciones HTTP: replay y 409 con payload distinto | `main.ts` (helpers de idempotencia); `tests/{api.v1,idempotency}.test.ts` (CI, commit `16cb9a0`) | Cumplido | Aplicada a las rutas de mutación (incluido `POST /v1/outbox/:id/reprocess`), con replay y conflicto por payload distinto verificados. |
+| I-02 | Idempotencia de tareas por `idempotency_key` | `UNIQUE (tenant_id, idempotency_key)`; `getTaskByIdempotencyKey`; `tests/idempotency.test.ts` (CI, commit `16cb9a0`) | Cumplido | Repetir la creación con la misma clave devuelve la task existente (200) sin duplicar. |
 | I-03 | Idempotencia de eventos en el worker (`event_id`) | `dispatcher.ts`; tests de queue y del store DB | Cumplido | Duplicados ya procesados se marcan `done` sin re-ejecutar el handler. |
 
 ### 3.10 Persistencia
@@ -144,7 +144,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
-| R-01 | OODA coordinator (observe/orient/decide/act) en ejecución | `packages/application`, `apps/control-plane-api` | Pendiente | No existe módulo OODA ni job periódico `goal.evaluate`; el "ciclo" actual son endpoints manuales.|
+| R-01 | OODA coordinator (observe/orient/decide/act) en ejecución | `packages/application/src/ooda.ts`; `tests/ooda.test.ts` (CI, commit `16cb9a0`) | Cumplido | Coordinador determinista: decide noop/evaluar/replan/esperar approval y ejecuta solo evaluación segura; replan se emite como recomendación. |
 | R-02 | Autonomía real: dispatch automático, política, presupuesto y approvals en el flujo | `worker.ts`/`main.ts` (worker in-process), `main.ts` (límites/autonomy/approvals); CI commit `28b3252` | Parcial | Hay dispatch automático configurable, presupuesto `max_actions`, autonomy gating y approvals con continuación; falta policy completa en todos los flujos y un scheduler desplegado con supervisión. |
 | R-03 | LLM / ModelGateway | `packages/contracts/src/index.ts` (stub) | Pendiente | **Fuera de alcance C02** por diseño (§3 y ADR-009 §12): se define la interfaz y se integra en C14+. No hay `ModelGateway` ni proveedor.|
 
