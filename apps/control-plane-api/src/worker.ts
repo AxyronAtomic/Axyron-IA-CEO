@@ -19,7 +19,7 @@
 import { randomUUID } from "node:crypto";
 
 import { DomainError, newId } from "@axyron/domain";
-import { evaluateGoal } from "@axyron/application";
+import { evaluateGoal, runOodaCycle } from "@axyron/application";
 import { expireApprovalRequest } from "@axyron/security";
 import {
   DEFAULT_WORKER_OPTIONS,
@@ -32,7 +32,7 @@ import {
   type OutboxStore,
   type WorkerRuntimeOptions,
 } from "@axyron/queue";
-import { createDbOutboxWorkerStore, insertDecision, listApprovalRequests, type AnyDb } from "@axyron/db";
+import { createDbOutboxWorkerStore, insertDecision, listApprovalRequests, listGoalsByTenant, type AnyDb } from "@axyron/db";
 
 import { createDbApplicationPorts, createDbApprovalStore } from "./application-runtime.ts";
 
@@ -69,6 +69,8 @@ export interface OutboxWorkerOptions {
    * timers) before dispatching outbox events. The interval is measured with
    * `now`, so tests can advance it deterministically. Disabled by default.
    */
+  /** How often the OODA goal-evaluation tick runs on the poll cycle (0/undefined disables). */
+  oodaIntervalMs?: number;
   sweepIntervalMs?: number;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
@@ -339,7 +341,10 @@ class OutboxWorkerRuntime extends WorkerRuntime<unknown> {
   private readonly clock: () => Date;
   private readonly sweep: (() => Promise<void>) | undefined;
   private readonly sweepIntervalMs: number | undefined;
+  private readonly ooda: (() => Promise<void>) | undefined;
+  private readonly oodaIntervalMs: number | undefined;
   private lastSweepAtMs: number | null = null;
+  private lastOodaAtMs: number | null = null;
 
   constructor(input: {
     runtime: WorkerRuntimeOptions<unknown>;
@@ -349,11 +354,15 @@ class OutboxWorkerRuntime extends WorkerRuntime<unknown> {
     onMissingHandler: (record: OutboxRecord<unknown>) => void;
     sweep?: () => Promise<void>;
     sweepIntervalMs?: number;
+    ooda?: () => Promise<void>;
+    oodaIntervalMs?: number;
   }) {
     super(input.runtime);
     this.clock = input.now;
     this.sweep = input.sweep;
     this.sweepIntervalMs = input.sweepIntervalMs;
+    this.ooda = input.ooda;
+    this.oodaIntervalMs = input.oodaIntervalMs;
     this.outboxDispatcher = new OutboxDispatcher<unknown>({
       store: input.runtime.store,
       handlers: input.runtime.handlers,
@@ -367,6 +376,7 @@ class OutboxWorkerRuntime extends WorkerRuntime<unknown> {
 
   override async dispatchOnce(): Promise<DispatchResult> {
     await this.runSweepIfDue();
+    await this.runOodaIfDue();
     return this.outboxDispatcher.dispatchOnce();
   }
 
@@ -384,6 +394,22 @@ class OutboxWorkerRuntime extends WorkerRuntime<unknown> {
       await this.sweep();
     } catch {
       // Never let the sweep break event dispatch.
+    }
+  }
+
+  /**
+   * Periodic OODA tick: evaluates active goals at most once per
+   * `oodaIntervalMs`. Individual goal failures are logged by the tick itself.
+   */
+  private async runOodaIfDue(): Promise<void> {
+    if (!this.ooda || this.oodaIntervalMs === undefined) return;
+    const nowMs = this.clock().getTime();
+    if (this.lastOodaAtMs !== null && nowMs - this.lastOodaAtMs < this.oodaIntervalMs) return;
+    this.lastOodaAtMs = nowMs;
+    try {
+      await this.ooda();
+    } catch {
+      // Never let the OODA tick break event dispatch.
     }
   }
 }
@@ -458,6 +484,55 @@ export async function startOutboxWorker(options: OutboxWorkerOptions): Promise<S
         }
       : undefined;
 
+  const oodaIntervalMs = options.oodaIntervalMs;
+  const ooda =
+    oodaIntervalMs !== undefined && oodaIntervalMs > 0
+      ? async (): Promise<void> => {
+          const tenantIds = options.tenantId !== undefined
+            ? [options.tenantId]
+            : (
+                await options.db.query<{ tenant_id: string }>(
+                  `SELECT DISTINCT tenant_id FROM goals WHERE status IN ('in_progress','evaluating')`,
+                )
+              ).rows.map((row) => row.tenant_id);
+          for (const tenantId of tenantIds) {
+            const goals = await listGoalsByTenant(options.db, tenantId);
+            for (const goal of goals) {
+              if (goal.status !== "in_progress" && goal.status !== "evaluating") continue;
+              try {
+                const ports = createDbApplicationPorts(options.db, {
+                  tenantId,
+                  actorId: OODA_ACTOR_ID,
+                  actorType: "system",
+                });
+                const result = await runOodaCycle(ports, {
+                  tenant_id: tenantId,
+                  goal_id: goal.id,
+                  evaluated_by: OODA_ACTOR_ID,
+                });
+                options.logger?.({
+                  event_type: "axyron.ooda.tick.v1",
+                  event_id: goal.id,
+                  outcome: "done",
+                  detail: `${result.decision.action}:${result.outcome}`,
+                });
+              } catch (err) {
+                if (err instanceof DomainError) {
+                  options.logger?.({
+                    event_type: "axyron.ooda.tick.v1",
+                    event_id: goal.id,
+                    outcome: "failed",
+                    detail: err.message,
+                  });
+                  continue;
+                }
+                throw err;
+              }
+            }
+          }
+        }
+      : undefined;
+
   const runtime = new OutboxWorkerRuntime({
     runtime: {
       store,
@@ -475,6 +550,7 @@ export async function startOutboxWorker(options: OutboxWorkerOptions): Promise<S
     now,
     onMissingHandler: (record) => reportMissingHandler(record, options.logger),
     ...(sweep !== undefined ? { sweep, sweepIntervalMs } : {}),
+    ...(ooda !== undefined ? { ooda, oodaIntervalMs } : {}),
   });
 
   const signal = options.signal;

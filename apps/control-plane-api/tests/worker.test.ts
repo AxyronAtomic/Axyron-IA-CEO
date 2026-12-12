@@ -90,7 +90,11 @@ interface RunningWorker {
  * Starts the real worker but keeps its poll loop parked in the injected sleep
  * until `stop()`, so tests drive dispatch deterministically.
  */
-async function startTestWorker(t: test.TestContext, server: StartedApiServer): Promise<RunningWorker> {
+async function startTestWorker(
+  t: test.TestContext,
+  server: StartedApiServer,
+  extra: Partial<OutboxWorkerOptions> = {},
+): Promise<RunningWorker> {
   const gate = deferred();
   const sleepStarted = deferred();
   const logs: OutboxWorkerLogEntry[] = [];
@@ -105,6 +109,7 @@ async function startTestWorker(t: test.TestContext, server: StartedApiServer): P
       return gate.promise;
     },
     logger: (entry) => logs.push(entry),
+    ...extra,
   };
 
   const handle = await startOutboxWorker(options);
@@ -450,5 +455,22 @@ test("dead-lettered event does not block replanning the failed goal", async (t) 
   assert.equal(body.data.goal.status, "planned");
   assert.equal(body.data.plan.version, 2);
 
+  await worker.stop();
+});
+
+
+test("periodic OODA tick evaluates active goals", async (t) => {
+  const server = await boot(t);
+  const seeded = await seedGoalWithTask(server, { goalStatus: "in_progress", taskStatus: "succeeded" });
+  const worker = await startTestWorker(t, server, { oodaIntervalMs: 1000 });
+
+  await worker.dispatchOnce();
+
+  const goal = await getGoalById(server.db, TENANT, seeded.goalId);
+  assert.equal(goal?.status, "completed");
+  assert.ok(
+    worker.logs.some((entry) => entry.event_type === "axyron.ooda.tick.v1" && entry.outcome === "done"),
+    "OODA tick must log the evaluated decision",
+  );
   await worker.stop();
 });
