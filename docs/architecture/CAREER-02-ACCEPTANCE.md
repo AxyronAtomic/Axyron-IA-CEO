@@ -28,16 +28,16 @@ La evidencia son rutas, endpoints y tests **presentes**. Este documento no afirm
 | Goal lifecycle | 4 | 1 | 0 | 5 |
 | Plan | 3 | 0 | 0 | 3 |
 | Task | 6 | 0 | 0 | 6 |
-| Goal evaluation | 0 | 2 | 0 | 2 |
+| Goal evaluation | 1 | 1 | 0 | 2 |
 | Policy y approvals | 6 | 0 | 0 | 6 |
 | Outbox y worker | 3 | 1 | 0 | 4 |
 | Audit | 3 | 0 | 0 | 3 |
 | Auth y tenant guard | 2 | 1 | 0 | 3 |
 | Idempotencia | 3 | 0 | 0 | 3 |
-| Persistencia | 2 | 1 | 0 | 3 |
+| Persistencia | 3 | 0 | 0 | 3 |
 | Tests | 3 | 1 | 0 | 4 |
 | Runtime, OODA y autonomía | 1 | 1 | 1 | 3 |
-| **Total** | **38** | **6** | **1** | **45** |
+| **Total** | **40** | **4** | **1** | **45** |
 
 Los conteos son de **criterios**, no de calidad global ni de cobertura de código. Un criterio con implementación de librería pero sin integración en la app se marca `Parcial`, no `Cumplido`.
 
@@ -77,7 +77,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 | ID | Criterio | Evidencia | Estado | Nota |
 |---|---|---|---|---|
 | E-01 | Evaluación agregada del goal por tareas y criterios | `evaluate-goal.ts`; tests de aplicación; `POST /v1/goals/:id/evaluate/application`; `c02.acceptance.test.ts` (CI) | Cumplido | Agrega tasks/criterios, decide `completed/failed/blocked`, el goal alcanza los estados por API y se setea `completed_at`. El registro de decisión de dominio se cubre en E-02. |
-| E-02 | Registro de decisiones del CEO Core (`decisions`) | `packages/db/src/repos/decisions.ts`; `main.ts` (endpoint legacy de evaluación de tarea inserta decisión) | Parcial | Tabla y repo existen; el endpoint legacy inserta decisiones. Los use cases de evaluación/replan no registran decisión (solo outbox y audit). No hay Decision Service dedicado. |
+| E-02 | Registro de decisiones del CEO Core (`decisions`) | `packages/db/src/repos/decisions.ts`; `main.ts` (`recordCeoDecision` en flujos de aplicación); `tests/decisions.test.ts` (CI, commit `bbaa19f`) | Cumplido | Approval request/decision, evaluación de task/goal y replan registran decisión append-only con actor, tipo, resumen y output. |
 
 ### 3.5 Policy y approvals
 
@@ -129,7 +129,7 @@ Los conteos son de **criterios**, no de calidad global ni de cobertura de códig
 |---|---|---|---|---|
 | D-01 | SQLite dev: adaptador + migraciones 001-003 | `packages/db/src/adapters/sqlite.ts`; `migrations/sqlite/*`; tests DB y API | Cumplido | Perfil por defecto `DB_PROFILE=local-sqlite`. |
 | D-02 | Esquema PG portable | `packages/db/src/migrations/pg/001-003`; `adapters/pg.ts`; `packages/db/tests/pg.integration.test.ts`; step CI "Test PostgreSQL integration" (servicio postgres:16) | Cumplido | Verificado en GitHub Actions (run https://github.com/AxyronAtomic/Axyron-IA-CEO/actions/runs/48315729551, commit `e70d4c3`): migraciones 001-003 aplicadas en PG real, repos tenant-scoped, audit append-only y outbox claim/done. Corregido bug real: `authorization` es palabra reservada en PG (columna citada). No cubre la API completa contra PG. La API smoke también corre contra PG (commit `893a678`). |
-| D-03 | Invariantes cross-tenant (FK/validación + tests) | guards en repos y use cases; tests DB y API | Parcial | Hay tenant scoping en queries y tests negativos de lectura; no hay constraint DB que impida FK entre tenants ni matriz de tests de escritura cross-tenant para todas las tablas. |
+| D-03 | Invariantes cross-tenant (FK/validación + tests) | guards en repos y use cases; `packages/db/tests/cross_tenant.test.ts` (CI, commit `bbaa19f`) | Cumplido | Matriz de lecturas y escrituras cross-tenant sobre goals/plans/tasks/evidence/audit/outbox: el tenant ajeno no ve ni muta filas. La integridad FK entre tenants a nivel de constraint queda como mejora de esquema documentada. |
 
 ### 3.11 Tests
 
