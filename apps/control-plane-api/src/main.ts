@@ -50,6 +50,7 @@ import {
   listAuditEventsByTenant,
   listEvidenceBySubject,
   listGoalsByTenant,
+  listApprovalRequests,
   listPlansByGoal,
   listTasksByGoal,
   migrateDb,
@@ -575,6 +576,46 @@ async function requireRole(
   return role;
 }
 
+const AUTONOMY_LEVELS = ["supervised", "semi_autonomous", "autonomous"] as const;
+type AutonomyLevel = (typeof AUTONOMY_LEVELS)[number];
+
+function validateGoalConstraints(constraints: JsonObject): void {
+  const maxActions = constraints["max_actions"];
+  if (maxActions !== undefined && !(typeof maxActions === "number" && Number.isInteger(maxActions) && maxActions >= 0)) {
+    throw new DomainError("VALIDATION_ERROR", "constraints.max_actions must be a non-negative integer", 400);
+  }
+  const autonomy = constraints["autonomy_level"];
+  if (autonomy !== undefined && !(typeof autonomy === "string" && (AUTONOMY_LEVELS as readonly string[]).includes(autonomy))) {
+    throw new DomainError("VALIDATION_ERROR", `constraints.autonomy_level must be one of ${AUTONOMY_LEVELS.join("|")}`, 400);
+  }
+}
+
+function goalAutonomyLevel(constraints: JsonObject): AutonomyLevel {
+  const raw = constraints["autonomy_level"];
+  return typeof raw === "string" && (AUTONOMY_LEVELS as readonly string[]).includes(raw) ? (raw as AutonomyLevel) : "autonomous";
+}
+
+/** Enforces `constraints.max_actions` counting tasks already created for the goal. */
+async function assertActionBudget(
+  db: DbClient | TxClient,
+  tenantId: string,
+  goal: GoalRow,
+  newActions: number,
+): Promise<void> {
+  const raw = goal.constraints["max_actions"];
+  if (raw === undefined) return;
+  const max = typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : 0;
+  const existing = await listTasksByGoal(db, tenantId, goal.id);
+  if (existing.length + newActions > max) {
+    throw new DomainError("BUDGET_EXCEEDED", `Goal action budget exhausted (max_actions=${max})`, 409, {
+      goal_id: goal.id,
+      max_actions: max,
+      used: existing.length,
+      requested: newActions,
+    });
+  }
+}
+
 interface IdempotencyContext {
   key: string;
   route: string;
@@ -1022,6 +1063,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
           const replay = await maybeReplayIdempotent(db, tenantId, auth.actorId, idem);
           if (replay) { sendJson(res, replay.status, replay.body, baseHeaders); return; }
           const input = parseGoalCreateBody(body);
+          validateGoalConstraints(input.constraints);
 
           const result = await db.transaction(async (tx) => {
             await ensureTenant(tx, tenantId, { ownerUserId: auth.actorId, ownerEmail: auth.subject });
@@ -1060,6 +1102,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               });
               await updateGoalStatus(tx, tenantId, goalId, "planned");
               await setGoalCurrentPlan(tx, tenantId, goalId, planId);
+              await assertActionBudget(tx, tenantId, goal, (input.plan?.tasks ?? []).length);
 
               for (const t of (input.plan?.tasks ?? [])) {
                 const task = await createTask(tx, {
@@ -1264,6 +1307,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
                 }
               }
               await setGoalCurrentPlan(tx, tenantId, goalId, planId);
+              await assertActionBudget(tx, tenantId, goal, (input.tasks ?? []).length);
 
               const tasks: TaskRow[] = [];
               for (const t of (input.tasks ?? [])) {
@@ -1329,6 +1373,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
               if (!plan) throw new DomainError("NOT_FOUND", "Plan not found", 404);
               const goal = await getGoalById(tx, tenantId, plan.goal_id);
               if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+              await assertActionBudget(tx, tenantId, goal, 1);
               const task = await createTask(tx, {
                 id: newId("task"),
                 tenantId,
@@ -1377,6 +1422,7 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
             const result = await db.transaction(async (tx) => {
               const goal = await getGoalById(tx, tenantId, goalId);
               if (!goal) throw new DomainError("NOT_FOUND", "Goal not found", 404);
+              await assertActionBudget(tx, tenantId, goal, 1);
               let planId = goal.current_plan_id;
               if (!planId) {
                 const plans = await listPlansByGoal(tx, tenantId, goalId);
@@ -1763,6 +1809,24 @@ export function createApiServer(options: ApiServerOptions = {}): { server: http.
                 409,
                 { goal_id: goalId, max_replans: config.defaultMaxReplans, replans_used: replansUsed },
               );
+            }
+            const autonomyLevel = goalAutonomyLevel(existingGoal.constraints);
+            if (autonomyLevel !== "autonomous") {
+              const approvedApprovals = await listApprovalRequests(db, { tenantId, status: "approved", limit: 100 });
+              const now = nowIso();
+              const usable = approvedApprovals.find((approval) =>
+                approval.subject_id === goalId &&
+                approval.action_type === "goal.replan" &&
+                (approval.expires_at === null || approval.expires_at > now),
+              );
+              if (!usable) {
+                throw new DomainError(
+                  "APPROVAL_REQUIRED",
+                  `Replan requires an approved approval (autonomy_level=${autonomyLevel})`,
+                  409,
+                  { approval_action: "goal.replan", autonomy_level: autonomyLevel },
+                );
+              }
             }
             const ports = createDbApplicationPorts(db, { tenantId, actorId: auth.actorId, actorType: auth.actorType });
             const result = await replanGoal(
