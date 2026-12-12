@@ -77,7 +77,7 @@ test("owner token is exchanged for a signed session that authenticates requests"
 test("invalid, tampered and expired sessions are rejected", async (t) => {
   const server = await boot(t);
 
-  const wrong = await postJson(`${server.url}/v1/auth/login`, { token: "not-the-owner-token" });
+  const wrong = await postJson(`${server.url}/v1/auth/login`, { token: "invalid" });
   assert.equal(wrong.res.status, 401);
 
   const login = await postJson(`${server.url}/v1/auth/login`, { token: OWNER_TOKEN });
